@@ -1,6 +1,9 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adb;
 mod audio;
+mod net;
+mod relay;
 mod stream;
 mod windows_list;
 
@@ -9,14 +12,20 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use adb::{AdbDevice, AdbTunnel};
 use eframe::egui;
-use stream::{build_receive_args, build_send_args, local_ip_hint, Mode, Settings, Source, Streamer, MAX_LOG_LINES};
+use net::LocalAddr;
+use relay::RelayServer;
+use stream::{
+    build_receive_args, build_send_args, build_usb_send_args, Mode, Settings, Source, Streamer,
+    Transport, MAX_LOG_LINES,
+};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 680.0])
-            .with_min_inner_size([420.0, 540.0]),
+            .with_inner_size([500.0, 740.0])
+            .with_min_inner_size([440.0, 580.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -54,10 +63,18 @@ fn find_program(name: &str) -> Option<PathBuf> {
 struct Studio {
     ffmpeg: Option<PathBuf>,
     ffplay: Option<PathBuf>,
+    adb: Option<PathBuf>,
     mode: Mode,
+    transport: Transport,
     source: Source,
     titles: Vec<String>,
     picked: Option<String>,
+    adb_devices: Vec<AdbDevice>,
+    adb_probed: bool,
+    adb_error: Option<String>,
+    picked_serial: Option<String>,
+    auto_open_on_device: bool,
+    local_addrs: Vec<LocalAddr>,
     fps: u32,
     height: u32,
     kbps: u32,
@@ -65,6 +82,8 @@ struct Studio {
     host: String,
     audio: bool,
     streamer: Option<Streamer>,
+    relay: Option<RelayServer>,
+    tunnel: Option<AdbTunnel>,
     started: Option<Instant>,
     log: Arc<Mutex<Vec<String>>>,
     error: Option<String>,
@@ -75,10 +94,18 @@ impl Studio {
         Self {
             ffmpeg: find_program("ffmpeg"),
             ffplay: find_program("ffplay"),
+            adb: adb::find_adb(),
             mode: Mode::Send,
+            transport: Transport::Network,
             source: Source::Desktop,
             titles: windows_list::window_titles(),
             picked: None,
+            adb_devices: Vec::new(),
+            adb_probed: false,
+            adb_error: None,
+            picked_serial: None,
+            auto_open_on_device: true,
+            local_addrs: net::local_ipv4_addrs(),
             fps: 30,
             height: 720,
             kbps: 4000,
@@ -86,10 +113,84 @@ impl Studio {
             host: String::new(),
             audio: true,
             streamer: None,
+            relay: None,
+            tunnel: None,
             started: None,
             log: Arc::new(Mutex::new(Vec::new())),
             error: None,
         }
+    }
+
+    fn refresh_ips(&mut self) {
+        self.local_addrs = net::local_ipv4_addrs();
+    }
+
+    fn refresh_adb(&mut self) {
+        self.adb_probed = true;
+        self.adb_error = None;
+        if self.adb.is_none() {
+            self.adb = adb::find_adb();
+        }
+        let Some(adb) = &self.adb else {
+            self.adb_devices.clear();
+            self.picked_serial = None;
+            return;
+        };
+        match adb::list_devices(adb) {
+            Ok(list) => {
+                let keep = self
+                    .picked_serial
+                    .as_ref()
+                    .filter(|sel| list.iter().any(|d| &d.serial == *sel))
+                    .cloned();
+                self.picked_serial = keep.or_else(|| {
+                    list.iter()
+                        .find(|d| d.is_ready())
+                        .or_else(|| list.first())
+                        .map(|d| d.serial.clone())
+                });
+                self.adb_devices = list;
+            }
+            Err(e) => {
+                self.adb_devices.clear();
+                self.picked_serial = None;
+                self.adb_error = Some(e);
+            }
+        }
+    }
+
+    fn selected_adb_device(&self) -> Option<&AdbDevice> {
+        let serial = self.picked_serial.as_deref()?;
+        self.adb_devices.iter().find(|d| d.serial == serial)
+    }
+
+    fn push_log(&self, line: String) {
+        let mut log = self.log.lock().unwrap();
+        if log.len() >= MAX_LOG_LINES {
+            log.remove(0);
+        }
+        log.push(line);
+    }
+
+    fn stop(&mut self) {
+        self.streamer = None;
+        self.relay = None;
+        self.tunnel = None;
+        self.started = None;
+    }
+
+    fn open_on_device(&self, adb: PathBuf, serial: String, port: u16) {
+        let log = self.log.clone();
+        let url = format!("http://127.0.0.1:{port}");
+        std::thread::spawn(move || {
+            if let Err(e) = adb::open_url_on_device(&adb, &serial, &url) {
+                let mut lines = log.lock().unwrap();
+                if lines.len() >= MAX_LOG_LINES {
+                    lines.remove(0);
+                }
+                lines.push(format!("Could not auto-open browser on device: {e}"));
+            }
+        });
     }
 
     fn start(&mut self) {
@@ -109,60 +210,84 @@ impl Studio {
             self.error = Some("Port must be between 1 and 65535.".into());
             return;
         }
-        let (program, args, label) = match settings.mode {
-            Mode::Send => {
-                if settings.source == Source::Window && settings.window_title.is_empty() {
-                    self.error = Some("Pick the window you want to capture.".into());
-                    return;
-                }
-                let Some(ffmpeg) = self.ffmpeg.clone() else {
-                    self.error = Some("ffmpeg not found. Put ffmpeg.exe next to this app or on PATH.".into());
-                    return;
-                };
-                (ffmpeg, build_send_args(&settings), "ffmpeg")
-            }
+
+        match settings.mode {
             Mode::Receive => {
                 if settings.host.is_empty() {
                     self.error = Some("Enter the sender's IP address.".into());
                     return;
                 }
                 let Some(ffplay) = self.ffplay.clone() else {
-                    self.error = Some("ffplay not found (it ships with ffmpeg). Put ffplay.exe next to this app or on PATH.".into());
+                    self.error = Some(
+                        "ffplay not found (it ships with ffmpeg). Put ffplay.exe next to this app or on PATH.".into(),
+                    );
                     return;
                 };
-                (ffplay, build_receive_args(&settings.host, settings.port), "ffplay")
+                let args = build_receive_args(&settings.host, settings.port);
+                self.push_log(format!("> {} {}", ffplay.display(), args.join(" ")));
+                match Streamer::spawn(&ffplay, &args, self.log.clone()) {
+                    Ok(s) => {
+                        self.streamer = Some(s);
+                        self.started = Some(Instant::now());
+                    }
+                    Err(e) => self.error = Some(format!("Could not start ffplay: {e}")),
+                }
             }
+            Mode::Send => {
+                if settings.source == Source::Window && settings.window_title.is_empty() {
+                    self.error = Some("Pick the window you want to capture.".into());
+                    return;
+                }
+                let Some(ffmpeg) = self.ffmpeg.clone() else {
+                    self.error = Some(
+                        "ffmpeg not found. Put ffmpeg.exe next to this app or on PATH.".into(),
+                    );
+                    return;
+                };
+
+                if self.transport == Transport::UsbCable {
+                    self.start_usb_send(ffmpeg, settings);
+                } else {
+                    self.start_network_send(ffmpeg, settings);
+                }
+            }
+        }
+    }
+
+    fn open_audio_pipe(&mut self) -> Result<std::sync::mpsc::Sender<std::process::ChildStdin>, ()> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
+        let log = self.log.clone();
+        std::thread::spawn(move || audio::run(ready_tx, stdin_rx, log));
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(stdin_tx),
+            Ok(Err(e)) => {
+                self.error = Some(format!("System sound unavailable: {e}"));
+                Err(())
+            }
+            Err(_) => {
+                self.error = Some("System sound: timed out opening the playback device.".into());
+                Err(())
+            }
+        }
+    }
+
+    fn start_network_send(&mut self, ffmpeg: PathBuf, settings: Settings) {
+        let audio_out = if settings.audio {
+            match self.open_audio_pipe() {
+                Ok(tx) => Some(tx),
+                Err(()) => return,
+            }
+        } else {
+            None
         };
 
-        // Open the system-audio device before ffmpeg, so a failure is reported
-        // instead of ffmpeg hanging on an empty pipe.
-        let mut audio_out = None;
-        if settings.mode == Mode::Send && settings.audio {
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-            let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
-            let log = self.log.clone();
-            std::thread::spawn(move || audio::run(ready_tx, stdin_rx, log));
-            match ready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(())) => audio_out = Some(stdin_tx),
-                Ok(Err(e)) => {
-                    self.error = Some(format!("System sound unavailable: {e}"));
-                    return;
-                }
-                Err(_) => {
-                    self.error = Some("System sound: timed out opening the playback device.".into());
-                    return;
-                }
-            }
-        }
-
-        {
-            let mut log = self.log.lock().unwrap();
-            log.push(format!("> {} {}", program.display(), args.join(" ")));
-        }
+        let args = build_send_args(&settings);
+        self.push_log(format!("> {} {}", ffmpeg.display(), args.join(" ")));
         let spawned = if audio_out.is_some() {
-            Streamer::spawn_with_stdin(&program, &args, self.log.clone())
+            Streamer::spawn_with_stdin(&ffmpeg, &args, self.log.clone())
         } else {
-            Streamer::spawn(&program, &args, self.log.clone())
+            Streamer::spawn(&ffmpeg, &args, self.log.clone())
         };
         match spawned {
             Ok(mut s) => {
@@ -172,7 +297,86 @@ impl Studio {
                 self.streamer = Some(s);
                 self.started = Some(Instant::now());
             }
-            Err(e) => self.error = Some(format!("Could not start {label}: {e}")),
+            Err(e) => self.error = Some(format!("Could not start ffmpeg: {e}")),
+        }
+    }
+
+    fn start_usb_send(&mut self, ffmpeg: PathBuf, settings: Settings) {
+        let mut tunnel = None;
+        if self.adb.is_some() && !self.adb_probed {
+            self.refresh_adb();
+        }
+        if let Some(dev) = self.selected_adb_device().cloned() {
+            if !dev.is_ready() {
+                self.error = Some(format!(
+                    "Android device {} is '{}'. Unlock the phone, allow USB debugging, and click Refresh.",
+                    dev.serial, dev.state
+                ));
+                return;
+            }
+            if let Some(adb) = &self.adb {
+                match AdbTunnel::open(adb, &dev.serial, settings.port, settings.port) {
+                    Ok(t) => {
+                        self.push_log(format!(
+                            "USB tunnel ready: adb reverse tcp:{} -> tcp:{} ({})",
+                            settings.port, settings.port, dev.serial
+                        ));
+                        tunnel = Some(t);
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                        return;
+                    }
+                }
+            }
+        } else {
+            self.refresh_ips();
+            self.push_log(format!(
+                "No ADB device selected — serving HTTP stream on port {} for USB Tethering / LAN.",
+                settings.port
+            ));
+        }
+
+        let (listener, mut relay) = match RelayServer::bind(settings.port, settings.audio) {
+            Ok(v) => v,
+            Err(e) => {
+                self.error = Some(format!("Could not bind port {}: {e}", settings.port));
+                return;
+            }
+        };
+
+        let audio_out = if settings.audio {
+            match self.open_audio_pipe() {
+                Ok(tx) => Some(tx),
+                Err(()) => return,
+            }
+        } else {
+            None
+        };
+
+        let args = build_usb_send_args(&settings);
+        self.push_log(format!("> {} {}", ffmpeg.display(), args.join(" ")));
+        match Streamer::spawn_piped_stdout(&ffmpeg, &args, self.log.clone(), audio_out.is_some()) {
+            Ok(mut s) => {
+                if let (Some(tx), Some(stdin)) = (audio_out, s.take_stdin()) {
+                    let _ = tx.send(stdin);
+                }
+                let Some(stdout) = s.take_stdout() else {
+                    self.error = Some("Internal error: ffmpeg stdout was not piped.".into());
+                    return;
+                };
+                relay.start(listener, stdout, self.log.clone());
+                if self.auto_open_on_device {
+                    if let (Some(adb), Some(t)) = (self.adb.clone(), tunnel.as_ref()) {
+                        self.open_on_device(adb, t.serial().to_string(), settings.port);
+                    }
+                }
+                self.tunnel = tunnel;
+                self.relay = Some(relay);
+                self.streamer = Some(s);
+                self.started = Some(Instant::now());
+            }
+            Err(e) => self.error = Some(format!("Could not start ffmpeg: {e}")),
         }
     }
 
@@ -180,13 +384,17 @@ impl Studio {
         let Some(status) = self.streamer.as_mut().and_then(Streamer::poll) else {
             return;
         };
-        self.streamer = None;
-        self.started = None;
-        let msg = match self.mode {
-            Mode::Send => format!(
+        let mode = self.mode;
+        let transport = self.transport;
+        self.stop();
+        let msg = match (mode, transport) {
+            (Mode::Send, Transport::Network) => format!(
                 "ffmpeg stopped ({status}) — see the log. Common causes: receiver disconnected, system-audio capture failed (try turning off 'Mirror system sound'), or the captured window closed."
             ),
-            Mode::Receive => format!(
+            (Mode::Send, Transport::UsbCable) => format!(
+                "ffmpeg stopped ({status}) — see the log. Common causes: system-audio capture failed (try turning off 'Mirror system sound'), or the captured window closed."
+            ),
+            (Mode::Receive, _) => format!(
                 "ffplay stopped ({status}) — could not connect, or the sender stopped. See the log."
             ),
         };
@@ -286,19 +494,154 @@ impl Studio {
                         .text("Bitrate"),
                 );
                 ui.checkbox(&mut self.audio, "Mirror system sound");
-            }
 
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("Connection (same Wi-Fi)").strong());
-            if self.mode == Mode::Send {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "On the other PC choose Receive and enter this IP: {}",
-                        local_ip_hint()
-                    ))
-                    .weak(),
-                );
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Connection").strong());
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.transport,
+                        Transport::Network,
+                        "Wi-Fi / LAN / Cable PC",
+                    );
+                    let usb_clicked = ui
+                        .radio_value(
+                            &mut self.transport,
+                            Transport::UsbCable,
+                            "USB Cable (Android)",
+                        )
+                        .clicked();
+                    if usb_clicked && !self.adb_probed {
+                        self.refresh_adb();
+                    }
+                });
+
+                match self.transport {
+                    Transport::Network => {
+                        ui.horizontal(|ui| {
+                            let primary = self
+                                .local_addrs
+                                .first()
+                                .map(|a| a.ip.as_str())
+                                .unwrap_or("your-lan-ip");
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "On the other PC choose Receive and enter: {primary}"
+                                ))
+                                .weak(),
+                            );
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(primary.to_string());
+                            }
+                            if ui.small_button("Refresh IPs").clicked() {
+                                self.refresh_ips();
+                            }
+                        });
+                        if self.local_addrs.len() > 1 {
+                            let list = self
+                                .local_addrs
+                                .iter()
+                                .map(LocalAddr::display_label)
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            ui.label(egui::RichText::new(format!("All IPs: {list}")).small().weak());
+                        }
+                    }
+                    Transport::UsbCable => {
+                        match &self.adb {
+                            Some(p) => {
+                                ui.label(
+                                    egui::RichText::new(format!("adb: {}", p.display())).weak(),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "adb.exe not found (optional: needed for USB debugging tunnel; USB Tethering works without adb).",
+                                    )
+                                    .weak(),
+                                );
+                            }
+                        }
+
+                        if self.adb.is_some() {
+                            let devices = self.adb_devices.clone();
+                            let mut picked = self.picked_serial.clone();
+                            let selected_label = devices
+                                .iter()
+                                .find(|d| picked.as_deref() == Some(d.serial.as_str()))
+                                .map(AdbDevice::label)
+                                .unwrap_or_else(|| "No USB debugging device found".into());
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("adb-device")
+                                    .width(300.0)
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        for d in &devices {
+                                            let is_sel =
+                                                picked.as_deref() == Some(d.serial.as_str());
+                                            if ui.selectable_label(is_sel, d.label()).clicked() {
+                                                picked = Some(d.serial.clone());
+                                            }
+                                        }
+                                    });
+                                if ui.button("Refresh").clicked() {
+                                    self.refresh_adb();
+                                    self.refresh_ips();
+                                }
+                            });
+                            if picked != self.picked_serial {
+                                self.picked_serial = picked;
+                            }
+                            if let Some(err) = &self.adb_error {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(230, 160, 60)),
+                                );
+                            }
+                        }
+
+                        if let Some(dev) = self.selected_adb_device() {
+                            if dev.is_ready() {
+                                ui.checkbox(
+                                    &mut self.auto_open_on_device,
+                                    "Auto-open viewer in phone/tablet browser",
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "USB tunnel URL: http://127.0.0.1:{} (or .../stream.mp4 in VLC/mpv)",
+                                        self.port
+                                    ))
+                                    .weak(),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Device is '{}' — unlock it, allow USB debugging, and click Refresh.",
+                                        dev.state
+                                    ))
+                                    .color(egui::Color32::from_rgb(230, 160, 60)),
+                                );
+                            }
+                        } else {
+                            let hint_url = self
+                                .local_addrs
+                                .first()
+                                .map(|a| format!("http://{}:{}", a.ip, self.port))
+                                .unwrap_or_else(|| format!("http://<pc-ip>:{}", self.port));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "USB Debugging: connect cable, enable USB debugging & click Refresh.\nUSB Tethering: turn on USB tethering and open {hint_url} on your device."
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                    }
+                }
             } else {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Connection (LAN / Cable)").strong());
                 ui.add(
                     egui::TextEdit::singleline(&mut self.host)
                         .hint_text("Sender IP (e.g. 192.168.1.5)")
@@ -325,8 +668,22 @@ impl Studio {
             let stop = egui::Button::new(egui::RichText::new("Stop").strong())
                 .fill(egui::Color32::from_rgb(185, 45, 55));
             if ui.add_enabled(live, stop).clicked() {
-                self.streamer = None;
-                self.started = None;
+                self.stop();
+            }
+            if live && self.mode == Mode::Send && self.transport == Transport::UsbCable {
+                if let (Some(adb), Some(t)) = (&self.adb, &self.tunnel) {
+                    if ui.button("Open on Device").clicked() {
+                        self.open_on_device(adb.clone(), t.serial().to_string(), self.port);
+                    }
+                    if ui.button("Copy URL").clicked() {
+                        ui.ctx().copy_text(format!("http://127.0.0.1:{}", self.port));
+                    }
+                } else if let Some(addr) = self.local_addrs.first() {
+                    if ui.button("Copy URL").clicked() {
+                        ui.ctx()
+                            .copy_text(format!("http://{}:{}", addr.ip, self.port));
+                    }
+                }
             }
             if ui.button("Clear log").clicked() {
                 self.log.lock().unwrap().clear();
@@ -384,9 +741,10 @@ impl eframe::App for Studio {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 match self.started {
                     Some(start) => {
-                        let label = match self.mode {
-                            Mode::Send => "MIRRORING (waiting for receiver)",
-                            Mode::Receive => "CONNECTED",
+                        let label = match (self.mode, self.transport) {
+                            (Mode::Send, Transport::Network) => "MIRRORING (waiting for receiver)",
+                            (Mode::Send, Transport::UsbCable) => "MIRRORING (USB / HTTP)",
+                            (Mode::Receive, _) => "CONNECTED",
                         };
                         ui.label(
                             egui::RichText::new(format!("{label} {}", hhmmss(start.elapsed())))

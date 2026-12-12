@@ -1,20 +1,24 @@
 ﻿# Streamlet
 
-Mirror your Windows screen (and system sound) to another Windows PC on the same Wi-Fi. No server, no account — just ffmpeg.
+Mirror your Windows screen (and system sound) to another Windows PC or an Android phone/tablet over Wi-Fi, Ethernet, or a USB cable. No server, no account — just ffmpeg.
 
 ## Run
 
 1. Get `ffmpeg` / `ffplay` (e.g. `winget install Gyan.FFmpeg`) and either put `ffmpeg.exe` + `ffplay.exe` next to `streamlet.exe` or leave them on `PATH`.
-2. `cargo run --release` (or run the exe) on **both** PCs.
-3. On the PC you want to share: choose **Send**, pick screen/window, set a port (default 5000), press **Start Mirroring**. Allow the Windows Firewall prompt on private networks.
-4. On the PC you want to watch: choose **Receive**, enter the sender IP shown on the sender, same port, press **Connect**.
+2. **PC to PC (Wi-Fi / Ethernet / USB Tethering):**
+   - On the PC you want to share: choose **Send**, pick screen/window, choose **Wi-Fi / LAN / Cable PC**, set a port (default 5000), press **Start Mirroring**. Allow the Windows Firewall prompt on private networks.
+   - On the PC you want to watch: choose **Receive**, enter the sender IP shown on the sender, same port, press **Connect**.
+3. **PC to Android phone/tablet (USB Cable):**
+   - **Option A — USB Debugging (`adb reverse`, no Wi-Fi/tethering needed):** Install Android Platform Tools (`adb.exe` next to `streamlet.exe`, on `PATH`, or in `%LOCALAPPDATA%\Android\Sdk\platform-tools`), enable USB Debugging on your phone/tablet, choose **USB Cable (Android)**, select your device, and press **Start Mirroring**. Streamlet sets up `adb reverse` and can auto-open `http://127.0.0.1:5000` in your phone's browser (or open `http://127.0.0.1:5000/stream.mp4` in VLC/mpv).
+   - **Option B — USB Tethering (no `adb` needed):** Turn on **USB tethering** in Android settings, choose **USB Cable (Android)**, press **Start Mirroring**, and open the displayed `http://<pc-ip>:5000` URL in your phone's browser (or `.../stream.mp4` in VLC/mpv).
 
 ## What it does
 
 - Capture: whole desktop or one window (`gdigrab`) + optional system sound (built-in WASAPI loopback, no extra driver)
 - 30/60 fps, native/1080p/720p/480p (never upscales), 500–12000 kbps
-- H.264 veryfast + zerolatency + AAC → MPEG-TS over TCP (LAN)
-- Live log of ffmpeg/ffplay output; Stop/close kills the process
+- PC-to-PC: H.264 veryfast + zerolatency + AAC → MPEG-TS over TCP (LAN / Ethernet / USB tethering)
+- PC-to-Android USB: H.264 main + zerolatency + AAC → fragmented MP4 over embedded HTTP/MSE viewer (`adb reverse` or USB tethering)
+- Live log of ffmpeg/ffplay output; Stop/close kills the process and cleans up `adb reverse` tunnels
 
 ## Not included (on purpose)
 

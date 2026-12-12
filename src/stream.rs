@@ -1,7 +1,6 @@
 use std::io::{BufRead, BufReader};
-use std::net::UdpSocket;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 
 pub const MAX_LOG_LINES: usize = 400;
@@ -16,6 +15,12 @@ pub enum Source {
 pub enum Mode {
     Send,
     Receive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transport {
+    Network,
+    UsbCable,
 }
 
 #[derive(Clone, Debug)]
@@ -49,24 +54,18 @@ pub fn connect_addr(host: &str, port: u16) -> String {
     format!("tcp://{host}:{port}?tcp_nodelay=1")
 }
 
-pub fn local_ip_hint() -> String {
-    // No packets sent; connect() just picks the outbound interface.
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
-            s.local_addr()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "your-lan-ip".into())
-}
-
-pub fn build_send_args(s: &Settings) -> Vec<String> {
+fn push_common_send_args(
+    s: &Settings,
+    gop: u32,
+    profile: Option<&str>,
+    a: &mut Vec<String>,
+) {
     let fps = s.fps.max(1);
-    let audio = s.audio;
-    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin"]
-        .iter()
-        .map(|v| v.to_string())
-        .collect();
+    a.extend(
+        ["-hide_banner", "-loglevel", "warning", "-nostdin"]
+            .into_iter()
+            .map(String::from),
+    );
 
     // video input
     a.extend(["-f", "gdigrab", "-framerate"].into_iter().map(String::from));
@@ -78,7 +77,7 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
     });
 
     // audio input: raw f32le stereo 48k piped from the WASAPI loopback thread
-    if audio {
+    if s.audio {
         a.extend(crate::audio::FFMPEG_INPUT.iter().map(|v| v.to_string()));
         a.push("pipe:0".into());
     }
@@ -91,10 +90,14 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
         format!("scale=-2:'min(ih,{})',format=yuv420p", s.height)
     });
     let kbps = s.kbps.max(100);
-    let gop = fps; // 1s keyframe interval so a joining receiver can decode quickly
-    for v in ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-bf", "0", "-b:v"] {
+    for v in ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency"] {
         a.push(v.into());
     }
+    if let Some(p) = profile {
+        a.push("-profile:v".into());
+        a.push(p.into());
+    }
+    a.extend(["-bf", "0", "-b:v"].into_iter().map(String::from));
     a.push(format!("{kbps}k"));
     a.push("-maxrate".into());
     a.push(format!("{kbps}k"));
@@ -113,6 +116,12 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
     } else {
         a.push("-an".into());
     }
+}
+
+pub fn build_send_args(s: &Settings) -> Vec<String> {
+    let fps = s.fps.max(1);
+    let mut a = Vec::new();
+    push_common_send_args(s, fps, None, &mut a);
 
     // mux + transport (MPEG-TS over TCP listen; receiver connects)
     a.extend(
@@ -132,6 +141,28 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
         .map(String::from),
     );
     a.push(listen_addr(s.port));
+    a
+}
+
+/// Builds ffmpeg args for USB/mobile mirroring: fragmented MP4 written to `pipe:1`
+/// with 0.5s keyframe-aligned fragments for low-latency browser MSE and VLC/mpv.
+pub fn build_usb_send_args(s: &Settings) -> Vec<String> {
+    let gop = (s.fps.max(1) / 2).max(1);
+    let mut a = Vec::new();
+    push_common_send_args(s, gop, Some("main"), &mut a);
+    a.extend(
+        [
+            "-f",
+            "mp4",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
     a
 }
 
@@ -159,6 +190,7 @@ pub fn build_receive_args(host: &str, port: u16) -> Vec<String> {
 pub struct Streamer {
     child: Child,
     stdin: Option<std::process::ChildStdin>,
+    stdout: Option<ChildStdout>,
 }
 
 impl Streamer {
@@ -167,7 +199,7 @@ impl Streamer {
         args: &[String],
         log: Arc<Mutex<Vec<String>>>,
     ) -> std::io::Result<Self> {
-        Self::spawn_inner(program, args, log, false)
+        Self::spawn_inner(program, args, log, false, false)
     }
 
     /// Same, but keeps stdin open so the caller can feed PCM into `pipe:0`.
@@ -176,7 +208,17 @@ impl Streamer {
         args: &[String],
         log: Arc<Mutex<Vec<String>>>,
     ) -> std::io::Result<Self> {
-        Self::spawn_inner(program, args, log, true)
+        Self::spawn_inner(program, args, log, true, false)
+    }
+
+    /// Spawns ffmpeg with stdout piped (`pipe:1`) and optional stdin piped (`pipe:0`).
+    pub fn spawn_piped_stdout(
+        program: &Path,
+        args: &[String],
+        log: Arc<Mutex<Vec<String>>>,
+        pipe_stdin: bool,
+    ) -> std::io::Result<Self> {
+        Self::spawn_inner(program, args, log, pipe_stdin, true)
     }
 
     fn spawn_inner(
@@ -184,6 +226,7 @@ impl Streamer {
         args: &[String],
         log: Arc<Mutex<Vec<String>>>,
         pipe_stdin: bool,
+        pipe_stdout: bool,
     ) -> std::io::Result<Self> {
         let mut cmd = Command::new(program);
         cmd.args(args)
@@ -192,7 +235,11 @@ impl Streamer {
             } else {
                 Stdio::null()
             })
-            .stdout(Stdio::null())
+            .stdout(if pipe_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -202,6 +249,7 @@ impl Streamer {
 
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
         let stderr = child.stderr.take().expect("stderr is piped");
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -217,12 +265,21 @@ impl Streamer {
             }
         });
 
-        Ok(Self { child, stdin })
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
     }
 
     /// Hands the ffmpeg stdin to the audio thread. `None` if stdin isn't piped.
     pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
         self.stdin.take()
+    }
+
+    /// Hands ffmpeg's stdout (`pipe:1`) to the USB HTTP relay.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
     }
 
     /// Returns the exit status once the process is gone.
@@ -287,6 +344,20 @@ mod tests {
         assert!(a.contains(&"-an".to_string()));
         assert!(!a.contains(&"f32le".to_string()));
         assert!(!a.contains(&"pipe:0".to_string()));
+    }
+
+    #[test]
+    fn usb_send_args_outputs_fmp4_to_stdout() {
+        let mut s = settings();
+        s.fps = 60;
+        let a = build_usb_send_args(&s);
+        assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "30"));
+        assert!(a.windows(2).any(|w| w[0] == "-profile:v" && w[1] == "main"));
+        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "mp4"));
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "-movflags" && w[1] == "frag_keyframe+empty_moov+default_base_moof"));
+        assert_eq!(a.last().unwrap(), "pipe:1");
     }
 
     #[test]
