@@ -820,10 +820,23 @@ reloadBtn.addEventListener('click', (e) => {
   start();
 });
 
+let frameQueue = [];
+
+function clearFrameQueue() {
+  while (frameQueue.length > 0) {
+    const f = frameQueue.shift();
+    try { f.close(); } catch (_) {}
+  }
+}
+
 function drawLoop() {
-  if (pendingFrame) {
-    const f = pendingFrame;
-    pendingFrame = null;
+  if (frameQueue.length > 0) {
+    while (frameQueue.length > 3) {
+      const drop = frameQueue.shift();
+      try { drop.close(); } catch (_) {}
+      fpsCount++;
+    }
+    const f = frameQueue.shift();
     if (cv.width !== f.displayWidth || cv.height !== f.displayHeight) {
       cv.width = f.displayWidth;
       cv.height = f.displayHeight;
@@ -837,6 +850,7 @@ function drawLoop() {
 requestAnimationFrame(drawLoop);
 
 async function configureDecoder(codecStr) {
+  clearFrameQueue();
   if (decoder && decoder.state !== 'closed') {
     try { decoder.close(); } catch (_) {}
   }
@@ -853,8 +867,11 @@ async function configureDecoder(codecStr) {
   }
   decoder = new VideoDecoder({
     output: (frame) => {
-      if (pendingFrame) pendingFrame.close();
-      pendingFrame = frame;
+      if (frameQueue.length > 6) {
+        const drop = frameQueue.shift();
+        try { drop.close(); } catch (_) {}
+      }
+      frameQueue.push(frame);
     },
     error: (err) => {
       setStatus('Decoder reset...', 'err');
@@ -877,6 +894,7 @@ async function start() {
     return;
   }
 
+  clearFrameQueue();
   generation++;
   const gen = generation;
   if (ws) {

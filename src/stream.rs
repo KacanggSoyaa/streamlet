@@ -222,9 +222,9 @@ fn push_common_send_args(
     a.push("-vf".into());
     a.push(match (use_ddagrab, s.height) {
         (true, 0) => "hwdownload,format=bgra,format=yuv420p".to_string(),
-        (true, h) => format!("hwdownload,format=bgra,scale=-2:'min(ih,{h})',format=yuv420p"),
+        (true, h) => format!("hwdownload,format=bgra,scale=-2:'min(ih,{h})':flags=fast_bilinear,format=yuv420p"),
         (false, 0) => "format=yuv420p".to_string(),
-        (false, h) => format!("scale=-2:'min(ih,{h})',format=yuv420p"),
+        (false, h) => format!("scale=-2:'min(ih,{h})':flags=fast_bilinear,format=yuv420p"),
     });
 
     let kbps = s.kbps.max(100);
@@ -545,7 +545,7 @@ mod tests {
     fn desktop_send_args() {
         let a = build_send_args(&settings());
         assert!(a.contains(&"desktop".to_string()));
-        assert!(a.contains(&"scale=-2:'min(ih,720)',format=yuv420p".to_string()));
+        assert!(a.contains(&"scale=-2:'min(ih,720)':flags=fast_bilinear,format=yuv420p".to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-b:v" && w[1] == "4000k"));
         assert!(a.windows(2).any(|w| w[0] == "-maxrate" && w[1] == "4000k"));
         assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "30"));
@@ -596,7 +596,7 @@ mod tests {
         s.encoder = VideoEncoder::Amf;
         let a = build_usb_send_args(&s);
         assert!(a.contains(&"ddagrab=framerate=60:draw_mouse=1".to_string()));
-        assert!(a.contains(&"hwdownload,format=bgra,scale=-2:'min(ih,720)',format=yuv420p".to_string()));
+        assert!(a.contains(&"hwdownload,format=bgra,scale=-2:'min(ih,720)':flags=fast_bilinear,format=yuv420p".to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_amf"));
         assert!(a.windows(2).any(|w| w[0] == "-usage" && w[1] == "ultralowlatency"));
         assert!(a.windows(2).any(|w| w[0] == "-forced_idr" && w[1] == "1"));
