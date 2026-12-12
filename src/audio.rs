@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use wasapi::{
     initialize_mta, AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType,
-    StreamMode, WaveFormat,
+    StreamMode, WasapiError, WaveFormat,
 };
 
 pub const RATE: usize = 48_000;
@@ -84,10 +84,20 @@ fn pump(
     stdin: &mut ChildStdin,
 ) -> std::io::Result<()> {
     let mut queue = std::collections::VecDeque::new();
+    let silence = vec![0u8; RATE * CHANNELS * 4];
     loop {
-        event
-            .wait_for_event(1000)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // A timeout just means "no audio yet" (nothing playing / a quiet gap);
+        // treating it as fatal would kill capture for the rest of the session.
+        match event.wait_for_event(1000) {
+            Ok(()) => {}
+            Err(WasapiError::EventTimeout) => {
+                // Pad the gap so audio timestamps stay in step with the video.
+                stdin.write_all(&silence)?;
+                stdin.flush()?;
+                continue;
+            }
+            Err(e) => return Err(std::io::Error::other(e.to_string())),
+        }
         loop {
             match capture.get_next_packet_size() {
                 Ok(Some(n)) if n > 0 => {
@@ -116,7 +126,11 @@ pub fn capture_for(limit: std::time::Duration) -> Result<Vec<u8>, String> {
     let mut queue = std::collections::VecDeque::new();
     let started = std::time::Instant::now();
     while started.elapsed() < limit {
-        event.wait_for_event(500).map_err(|e| e.to_string())?;
+        match event.wait_for_event(500) {
+            Ok(()) => {}
+            Err(WasapiError::EventTimeout) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
         loop {
             match capture.get_next_packet_size() {
                 Ok(Some(n)) if n > 0 => {
@@ -138,19 +152,23 @@ pub fn capture_for(limit: std::time::Duration) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    /// Captures 1s of system audio to %TEMP%\loopback.raw for inspection.
+    /// Captures 2s of system audio to %TEMP%\loopback.raw. Also guards the bug where a
+    /// quiet second (wait timeout) permanently killed the capture thread.
     /// Skips (passes) when the machine has no playback device.
     #[test]
     fn loopback_streams_audio() {
-        let data = match capture_for(std::time::Duration::from_secs(1)) {
+        let started = std::time::Instant::now();
+        let data = match capture_for(std::time::Duration::from_secs(2)) {
             Ok(d) => d,
+            Err(e) if e.contains("timed out") => panic!("capture died on silence: {e}"),
             Err(e) => {
                 println!("skipped, no audio device: {e}");
                 return;
             }
         };
+        let elapsed = started.elapsed();
         let _ = std::fs::write(std::env::temp_dir().join("loopback.raw"), &data);
-        println!("captured {} bytes", data.len());
-        assert!(data.len() > RATE * 4, "no audio data captured");
+        println!("captured {} bytes in {elapsed:?}", data.len());
+        assert!(elapsed.as_secs() >= 2, "capture aborted after {elapsed:?}");
     }
 }

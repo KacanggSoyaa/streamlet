@@ -494,6 +494,8 @@ mod tests {
             .send(sender.take_stdin().expect("piped stdin"))
             .expect("hand stdin to audio thread");
 
+        // Silence first: this used to kill the capture thread ("handle wait timed out").
+        std::thread::sleep(Duration::from_secs(3));
         // Something must reach the default output for the sender to capture.
         let mut tone = Command::new(&ffplay)
             .args(["-nodisp", "-autoexit", "-loglevel", "error"])
