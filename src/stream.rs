@@ -97,11 +97,11 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
     for v in ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-bf", "0", "-b:v"] {
         a.push(v.into());
     }
-    a.push(kbps.to_string());
+    a.push(format!("{kbps}k"));
     a.push("-maxrate".into());
-    a.push(kbps.to_string());
+    a.push(format!("{kbps}k"));
     a.push("-bufsize".into());
-    a.push((kbps * 2).to_string());
+    a.push(format!("{}k", kbps * 2));
     a.push("-g".into());
     a.push(gop.to_string());
     a.push("-keyint_min".into());
@@ -223,7 +223,8 @@ mod tests {
         let a = build_send_args(&settings());
         assert!(a.contains(&"desktop".to_string()));
         assert!(a.contains(&"scale=-2:'min(ih,720)',format=yuv420p".to_string()));
-        assert!(a.windows(2).any(|w| w[0] == "-b:v" && w[1] == "4000"));
+        assert!(a.windows(2).any(|w| w[0] == "-b:v" && w[1] == "4000k"));
+        assert!(a.windows(2).any(|w| w[0] == "-maxrate" && w[1] == "4000k"));
         assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "30"));
         assert!(a.windows(2).any(|w| w[0] == "-bf" && w[1] == "0"));
         assert!(a.windows(2).any(|w| w[0] == "-threads" && w[1] == thread_cap().to_string()));
