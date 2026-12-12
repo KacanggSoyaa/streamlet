@@ -4,9 +4,11 @@
 use std::io::Write;
 use std::process::ChildStdin;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use wasapi::{
-    initialize_mta, AudioCaptureClient, AudioClient, Direction, SampleType, StreamMode, WaveFormat,
+    initialize_mta, AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType,
+    StreamMode, WaveFormat,
 };
 
 pub const RATE: usize = 48_000;
@@ -16,8 +18,12 @@ pub const FFMPEG_INPUT: [&str; 7] = ["-f", "f32le", "-ar", "48000", "-ac", "2", 
 
 /// Runs on its own thread: opens the loopback client, reports readiness through
 /// `ready`, waits for ffmpeg's stdin, then pumps audio until the write fails.
-pub fn run(ready: Sender<Result<(), String>>, stdin_rx: Receiver<ChildStdin>) {
-    let (client, capture, event) = match init() {
+pub fn run(
+    ready: Sender<Result<(), String>>,
+    stdin_rx: Receiver<ChildStdin>,
+    log: Arc<Mutex<Vec<String>>>,
+) {
+    let (client, capture, event, device) = match init() {
         Ok(v) => v,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -32,15 +38,30 @@ pub fn run(ready: Sender<Result<(), String>>, stdin_rx: Receiver<ChildStdin>) {
     if client.start_stream().is_err() {
         return;
     }
+    note(&log, format!("System sound: capturing \"{device}\""));
     // Ends when ffmpeg stops reading (broken pipe).
-    let _ = pump(&capture, &event, &mut stdin);
+    if let Err(e) = pump(&capture, &event, &mut stdin) {
+        note(&log, format!("System sound stopped: {e}"));
+    }
     let _ = client.stop_stream();
 }
 
-fn init() -> Result<(AudioClient, AudioCaptureClient, wasapi::Handle), String> {
+fn note(log: &Mutex<Vec<String>>, msg: String) {
+    let mut log = log.lock().unwrap();
+    log.push(msg);
+    if log.len() > crate::stream::MAX_LOG_LINES {
+        log.remove(0);
+    }
+}
+
+fn init() -> Result<(AudioClient, AudioCaptureClient, wasapi::Handle, String), String> {
     initialize_mta()
         .ok()
         .map_err(|e| format!("COM: {e}"))?;
+    let device = DeviceEnumerator::new()
+        .and_then(|e| e.get_default_device(Direction::Render))
+        .and_then(|d| d.get_friendlyname())
+        .unwrap_or_else(|_| "default playback device".into());
     let mut client = AudioClient::new_default_device_client(Direction::Render)
         .map_err(|e| format!("default playback device: {e}"))?;
     let format = WaveFormat::new(32, 32, SampleType::Float, RATE, CHANNELS, None);
@@ -54,7 +75,7 @@ fn init() -> Result<(AudioClient, AudioCaptureClient, wasapi::Handle), String> {
         .map_err(|e| format!("loopback: {e}"))?;
     let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
     let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
-    Ok((client, capture, event))
+    Ok((client, capture, event, device))
 }
 
 fn pump(
@@ -89,7 +110,7 @@ fn pump(
 /// Opens the loopback device and captures for `limit`. Returns raw f32le bytes.
 #[cfg(test)]
 pub fn capture_for(limit: std::time::Duration) -> Result<Vec<u8>, String> {
-    let (client, capture, event) = init()?;
+    let (client, capture, event, _device) = init()?;
     client.start_stream().map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut queue = std::collections::VecDeque::new();

@@ -1,4 +1,4 @@
-﻿use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -290,5 +290,244 @@ mod tests {
     fn connect_addr_defaults() {
         assert_eq!(connect_addr("", 5000), "tcp://127.0.0.1:5000");
         assert_eq!(connect_addr(" 10.0.0.2 ", 6000), "tcp://10.0.0.2:6000");
+    }
+
+    /// Full app path: WASAPI loopback -> stdin -> ffmpeg -> MPEG-TS over TCP -> decode.
+    /// Plays a 1 kHz tone through ffplay so the loopback has real audio to capture.
+    /// Manual only (needs ffmpeg/ffplay, a playback device and ~10 s).
+    #[test]
+    #[ignore = "opens audio device + TCP port; run with: cargo test tcp_sender -- --ignored --nocapture"]
+    fn tcp_sender_streams_system_audio() {
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let Some(ffmpeg) = crate::find_program("ffmpeg") else {
+            println!("skipped: ffmpeg not found");
+            return;
+        };
+        let Some(ffplay) = crate::find_program("ffplay") else {
+            println!("skipped: ffplay not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join("streamlet-e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        let beep = dir.join("beep.wav");
+        let out = dir.join("mirror.ts");
+        let _ = std::fs::remove_file(&out);
+
+        let made = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=8",
+                "-c:a", "pcm_s16le",
+            ])
+            .arg(&beep)
+            .status()
+            .expect("generate tone");
+        assert!(made.success());
+
+        let mut s = settings();
+        s.port = 5599;
+        s.height = 480;
+        s.kbps = 1500;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut sender = Streamer::spawn_with_stdin(&ffmpeg, &build_send_args(&s), log.clone())
+            .expect("spawn sender");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stdin_tx, stdin_rx) = mpsc::channel();
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new()))));
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("audio thread report")
+            .expect("audio device");
+        stdin_tx
+            .send(sender.take_stdin().expect("piped stdin"))
+            .expect("hand stdin to audio thread");
+
+        // Play the tone; it goes out of the speakers and back in through loopback.
+        let mut player = Command::new(&ffplay)
+            .args(["-nodisp", "-autoexit", "-loglevel", "error"])
+            .arg(&beep)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start tone");
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let recv = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "mpegts", "-i", "tcp://127.0.0.1:5599",
+                "-t", "5", "-c", "copy",
+            ])
+            .arg(&out)
+            .status()
+            .expect("run receiver");
+        let _ = player.kill();
+        if !recv.success() {
+            let lines = log.lock().unwrap().join("\n");
+            panic!("receiver failed; sender log:\n{lines}");
+        }
+        drop(sender);
+
+        let probe = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-i"])
+            .arg(&out)
+            .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("probe recording");
+        let text = String::from_utf8_lossy(&probe.stderr);
+        let max_line = text
+            .lines()
+            .find(|l| l.contains("max_volume"))
+            .unwrap_or_else(|| panic!("no audio stream in the mirror:\n{text}"));
+        let db: f64 = max_line
+            .split("max_volume:")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches(" dB")
+            .parse()
+            .expect("parse max_volume");
+        println!("captured audio peak: {db} dB\n{max_line}");
+        assert!(db > -50.0, "system audio is silent over the wire: {max_line}");
+    }
+
+    /// Plays the mirror recorded by the test above with the app's receiver flags,
+    /// then checks the default output really made sound (captured back via loopback).
+    /// Manual only, and needs the file from `tcp_sender_streams_system_audio`.
+    #[test]
+    #[ignore = "plays audio; run after tcp_sender_streams_system_audio"]
+    fn ffplay_receiver_is_audible() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let file = std::env::temp_dir().join("streamlet-e2e").join("mirror.ts");
+        if !file.is_file() {
+            println!("skipped: run tcp_sender_streams_system_audio first");
+            return;
+        }
+        let Some(ffplay) = crate::find_program("ffplay") else {
+            println!("skipped: ffplay not found");
+            return;
+        };
+        let mut player = Command::new(&ffplay)
+            .args([
+                "-fflags", "nobuffer",
+                "-flags", "low_delay",
+                "-framedrop",
+                "-analyzeduration", "500000",
+                "-probesize", "500000",
+                "-f", "mpegts",
+                "-i",
+            ])
+            .arg(&file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start ffplay");
+        std::thread::sleep(Duration::from_millis(800));
+
+        let data = crate::audio::capture_for(Duration::from_secs(3)).expect("loopback");
+        let _ = player.kill();
+
+        let peak = data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+            .fold(0f32, f32::max);
+        println!("ffplay output peak: {peak}");
+        assert!(peak > 0.005, "ffplay played no audible audio");
+    }
+
+    /// Exact user setup: sender ffmpeg listens on TCP, receiver ffplay connects live.
+    /// Checks that the receiver actually makes sound (captured back via loopback).
+    #[test]
+    #[ignore = "opens audio + TCP; run with: cargo test tcp_receiver_is_audible -- --ignored --nocapture"]
+    fn tcp_receiver_is_audible() {
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let Some(ffmpeg) = crate::find_program("ffmpeg") else {
+            println!("skipped: ffmpeg not found");
+            return;
+        };
+        let Some(ffplay) = crate::find_program("ffplay") else {
+            println!("skipped: ffplay not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join("streamlet-e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        let beep = dir.join("beep.wav");
+        if !beep.is_file() {
+            let _ = Command::new(&ffmpeg)
+                .args([
+                    "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=1000:duration=8",
+                    "-c:a", "pcm_s16le",
+                ])
+                .arg(&beep)
+                .status();
+        }
+
+        let mut s = settings();
+        s.port = 5601;
+        s.height = 480;
+        s.kbps = 1500;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut sender = Streamer::spawn_with_stdin(&ffmpeg, &build_send_args(&s), log.clone())
+            .expect("spawn sender");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stdin_tx, stdin_rx) = mpsc::channel();
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new()))));
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("audio thread report")
+            .expect("audio device");
+        stdin_tx
+            .send(sender.take_stdin().expect("piped stdin"))
+            .expect("hand stdin to audio thread");
+
+        // Something must reach the default output for the sender to capture.
+        let mut tone = Command::new(&ffplay)
+            .args(["-nodisp", "-autoexit", "-loglevel", "error"])
+            .arg(&beep)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start tone");
+        std::thread::sleep(Duration::from_millis(1200));
+
+        // Receiver connects exactly like the app does.
+        let mut receiver = Command::new(&ffplay)
+            .args(build_receive_args("127.0.0.1", 5601))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start receiver");
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let data = crate::audio::capture_for(Duration::from_secs(3)).expect("loopback");
+        let _ = tone.kill();
+        let _ = receiver.kill();
+        drop(sender);
+
+        let peak = data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+            .fold(0f32, f32::max);
+        println!("receiver output peak over TCP: {peak}");
+        if peak <= 0.005 {
+            let lines = log.lock().unwrap().join("\n");
+            panic!("receiver was silent; sender log:\n{lines}");
+        }
     }
 }

@@ -140,7 +140,8 @@ impl Studio {
         if settings.mode == Mode::Send && settings.audio {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || audio::run(ready_tx, stdin_rx));
+            let log = self.log.clone();
+            std::thread::spawn(move || audio::run(ready_tx, stdin_rx, log));
             match ready_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(())) => audio_out = Some(stdin_tx),
                 Ok(Err(e)) => {
