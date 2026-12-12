@@ -83,17 +83,28 @@ fn pump(
     event: &wasapi::Handle,
     stdin: &mut ChildStdin,
 ) -> std::io::Result<()> {
+    use std::time::Instant;
     let mut queue = std::collections::VecDeque::new();
+    // One second of digital silence, written in slices of the exact length needed.
     let silence = vec![0u8; RATE * CHANNELS * 4];
+    let frame_bytes = CHANNELS * 4;
+    let mut last_write = Instant::now();
     loop {
         // A timeout just means "no audio yet" (nothing playing / a quiet gap);
         // treating it as fatal would kill capture for the rest of the session.
-        match event.wait_for_event(1000) {
+        match event.wait_for_event(200) {
             Ok(()) => {}
             Err(WasapiError::EventTimeout) => {
-                // Pad the gap so audio timestamps stay in step with the video.
-                stdin.write_all(&silence)?;
+                // Pad exactly the silence that passed, so audio timestamps keep
+                // matching the video instead of drifting on every quiet gap.
+                let mut frames = (last_write.elapsed().as_secs_f64() * RATE as f64) as usize;
+                while frames > 0 {
+                    let n = frames.min(RATE);
+                    stdin.write_all(&silence[..n * frame_bytes])?;
+                    frames -= n;
+                }
                 stdin.flush()?;
+                last_write = Instant::now();
                 continue;
             }
             Err(e) => return Err(std::io::Error::other(e.to_string())),
@@ -109,6 +120,7 @@ fn pump(
                     stdin.write_all(b)?;
                     stdin.flush()?;
                     queue.clear();
+                    last_write = Instant::now();
                 }
                 Ok(_) => break,
                 Err(_) => return Ok(()),

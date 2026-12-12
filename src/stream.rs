@@ -40,13 +40,13 @@ fn thread_cap() -> usize {
 }
 
 pub fn listen_addr(port: u16) -> String {
-    format!("tcp://0.0.0.0:{port}?listen=1")
+    format!("tcp://0.0.0.0:{port}?listen=1&tcp_nodelay=1")
 }
 
 pub fn connect_addr(host: &str, port: u16) -> String {
     let host = host.trim();
     let host = if host.is_empty() { "127.0.0.1" } else { host };
-    format!("tcp://{host}:{port}")
+    format!("tcp://{host}:{port}?tcp_nodelay=1")
 }
 
 pub fn local_ip_hint() -> String {
@@ -116,9 +116,20 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
 
     // mux + transport (MPEG-TS over TCP listen; receiver connects)
     a.extend(
-        ["-muxdelay", "0", "-muxpreload", "0", "-mpegts_flags", "resend_headers", "-f", "mpegts"]
-            .into_iter()
-            .map(String::from),
+        [
+            "-muxdelay",
+            "0",
+            "-muxpreload",
+            "0",
+            "-max_interleave_delta",
+            "0",
+            "-mpegts_flags",
+            "resend_headers",
+            "-f",
+            "mpegts",
+        ]
+        .into_iter()
+        .map(String::from),
     );
     a.push(listen_addr(s.port));
     a
@@ -258,7 +269,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "f32le"));
         assert!(a.contains(&"pipe:0".to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
-        assert_eq!(a.last().unwrap(), "tcp://0.0.0.0:5000?listen=1");
+        assert_eq!(a.last().unwrap(), "tcp://0.0.0.0:5000?listen=1&tcp_nodelay=1");
         assert!(thread_cap() >= 2);
     }
 
@@ -281,15 +292,15 @@ mod tests {
     #[test]
     fn receive_args() {
         let a = build_receive_args("192.168.1.5", 5000);
-        assert!(a.contains(&"tcp://192.168.1.5:5000".to_string()));
+        assert!(a.contains(&"tcp://192.168.1.5:5000?tcp_nodelay=1".to_string()));
         assert!(a.contains(&"-fflags".to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
     }
 
     #[test]
     fn connect_addr_defaults() {
-        assert_eq!(connect_addr("", 5000), "tcp://127.0.0.1:5000");
-        assert_eq!(connect_addr(" 10.0.0.2 ", 6000), "tcp://10.0.0.2:6000");
+        assert_eq!(connect_addr("", 5000), "tcp://127.0.0.1:5000?tcp_nodelay=1");
+        assert_eq!(connect_addr(" 10.0.0.2 ", 6000), "tcp://10.0.0.2:6000?tcp_nodelay=1");
     }
 
     /// Full app path: WASAPI loopback -> stdin -> ffmpeg -> MPEG-TS over TCP -> decode.
