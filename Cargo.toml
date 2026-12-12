@@ -1,0 +1,18 @@
+[package]
+name = "streamlet"
+version = "0.1.0"
+edition = "2021"
+description = "A lighter take on TikTok Live Studio: screen/window to RTMP"
+
+[dependencies]
+eframe = "0.37"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
