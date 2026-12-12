@@ -23,6 +23,64 @@ pub enum Transport {
     UsbCable,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureBackend {
+    Gdigrab,
+    Ddagrab,
+}
+
+impl CaptureBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ddagrab => "DXGI Desktop Duplication",
+            Self::Gdigrab => "GDI",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VideoEncoder {
+    Libx264,
+    Nvenc,
+    Amf,
+    Qsv,
+}
+
+impl VideoEncoder {
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Libx264 => "libx264",
+            Self::Nvenc => "h264_nvenc",
+            Self::Amf => "h264_amf",
+            Self::Qsv => "h264_qsv",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Libx264 => "CPU (libx264)",
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Amf => "AMD AMF",
+            Self::Qsv => "Intel QSV",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub capture: CaptureBackend,
+    pub encoder: VideoEncoder,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            capture: CaptureBackend::Gdigrab,
+            encoder: VideoEncoder::Libx264,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub mode: Mode,
@@ -35,6 +93,77 @@ pub struct Settings {
     pub port: u16,
     pub host: String,
     pub audio: bool,
+    pub capture: CaptureBackend,
+    pub encoder: VideoEncoder,
+}
+
+fn hidden_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+/// Probes whether DXGI Desktop Duplication (`ddagrab`) and GPU H.264 encoders work on this machine.
+pub fn probe_capabilities(ffmpeg: &Path) -> Capabilities {
+    let ddagrab_ok = hidden_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "ddagrab=framerate=30",
+            "-t",
+            "0.1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let capture = if ddagrab_ok {
+        CaptureBackend::Ddagrab
+    } else {
+        CaptureBackend::Gdigrab
+    };
+
+    let mut encoder = VideoEncoder::Libx264;
+    for candidate in [VideoEncoder::Nvenc, VideoEncoder::Amf, VideoEncoder::Qsv] {
+        let ok = hidden_command(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=256x256:r=30:d=0.1",
+                "-c:v",
+                candidate.ffmpeg_name(),
+                "-f",
+                "null",
+                "-",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            encoder = candidate;
+            break;
+        }
+    }
+
+    Capabilities { capture, encoder }
 }
 
 /// x264 defaults to 1.5x the logical cores and happily eats every one of them,
@@ -57,10 +186,11 @@ pub fn connect_addr(host: &str, port: u16) -> String {
 fn push_common_send_args(
     s: &Settings,
     gop: u32,
-    profile: Option<&str>,
+    keyframe_expr: Option<&str>,
     a: &mut Vec<String>,
 ) {
     let fps = s.fps.max(1);
+    let use_ddagrab = s.source == Source::Desktop && s.capture == CaptureBackend::Ddagrab;
     a.extend(
         ["-hide_banner", "-loglevel", "warning", "-nostdin"]
             .into_iter()
@@ -68,13 +198,18 @@ fn push_common_send_args(
     );
 
     // video input
-    a.extend(["-f", "gdigrab", "-framerate"].into_iter().map(String::from));
-    a.push(fps.to_string());
-    a.push("-i".into());
-    a.push(match s.source {
-        Source::Desktop => "desktop".into(),
-        Source::Window => format!("title={}", s.window_title),
-    });
+    if use_ddagrab {
+        a.extend(["-f", "lavfi", "-i"].into_iter().map(String::from));
+        a.push(format!("ddagrab=framerate={fps}:draw_mouse=1"));
+    } else {
+        a.extend(["-f", "gdigrab", "-framerate"].into_iter().map(String::from));
+        a.push(fps.to_string());
+        a.push("-i".into());
+        a.push(match s.source {
+            Source::Desktop => "desktop".into(),
+            Source::Window => format!("title={}", s.window_title),
+        });
+    }
 
     // audio input: raw f32le stereo 48k piped from the WASAPI loopback thread
     if s.audio {
@@ -82,22 +217,88 @@ fn push_common_send_args(
         a.push("pipe:0".into());
     }
 
-    // video encode
+    // video filter + encode
     a.push("-vf".into());
-    a.push(if s.height == 0 {
-        "format=yuv420p".to_string()
-    } else {
-        format!("scale=-2:'min(ih,{})',format=yuv420p", s.height)
+    a.push(match (use_ddagrab, s.height) {
+        (true, 0) => "hwdownload,format=bgra,format=yuv420p".to_string(),
+        (true, h) => format!("hwdownload,format=bgra,scale=-2:'min(ih,{h})',format=yuv420p"),
+        (false, 0) => "format=yuv420p".to_string(),
+        (false, h) => format!("scale=-2:'min(ih,{h})',format=yuv420p"),
     });
+
     let kbps = s.kbps.max(100);
-    for v in ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency"] {
-        a.push(v.into());
+    a.push("-c:v".into());
+    a.push(s.encoder.ffmpeg_name().into());
+    match s.encoder {
+        VideoEncoder::Libx264 => {
+            for v in [
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-profile:v",
+                "main",
+                "-bf",
+                "0",
+            ] {
+                a.push(v.into());
+            }
+            a.push("-threads".into());
+            a.push(thread_cap().to_string());
+        }
+        VideoEncoder::Nvenc => {
+            for v in [
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-rc",
+                "cbr",
+                "-zerolatency",
+                "1",
+                "-profile:v",
+                "main",
+                "-bf",
+                "0",
+            ] {
+                a.push(v.into());
+            }
+        }
+        VideoEncoder::Amf => {
+            for v in [
+                "-usage",
+                "ultralowlatency",
+                "-quality",
+                "speed",
+                "-profile:v",
+                "main",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+                "-forced_idr",
+                "1",
+            ] {
+                a.push(v.into());
+            }
+        }
+        VideoEncoder::Qsv => {
+            for v in [
+                "-preset",
+                "veryfast",
+                "-async_depth",
+                "1",
+                "-profile:v",
+                "main",
+                "-bf",
+                "0",
+            ] {
+                a.push(v.into());
+            }
+        }
     }
-    if let Some(p) = profile {
-        a.push("-profile:v".into());
-        a.push(p.into());
-    }
-    a.extend(["-bf", "0", "-b:v"].into_iter().map(String::from));
+
+    a.push("-b:v".into());
     a.push(format!("{kbps}k"));
     a.push("-maxrate".into());
     a.push(format!("{kbps}k"));
@@ -107,8 +308,10 @@ fn push_common_send_args(
     a.push(gop.to_string());
     a.push("-keyint_min".into());
     a.push(gop.to_string());
-    a.push("-threads".into());
-    a.push(thread_cap().to_string());
+    if let Some(expr) = keyframe_expr {
+        a.push("-force_key_frames".into());
+        a.push(expr.into());
+    }
 
     // audio encode
     if s.audio {
@@ -121,7 +324,7 @@ fn push_common_send_args(
 pub fn build_send_args(s: &Settings) -> Vec<String> {
     let fps = s.fps.max(1);
     let mut a = Vec::new();
-    push_common_send_args(s, fps, None, &mut a);
+    push_common_send_args(s, fps, Some("expr:gte(t,n_forced*1)"), &mut a);
 
     // mux + transport (MPEG-TS over TCP listen; receiver connects)
     a.extend(
@@ -145,11 +348,11 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
 }
 
 /// Builds ffmpeg args for USB/mobile mirroring: fragmented MP4 written to `pipe:1`
-/// with 0.5s keyframe-aligned fragments for low-latency browser MSE and VLC/mpv.
+/// with ~0.33s keyframe-aligned fragments for low-latency browser MSE and VLC/mpv.
 pub fn build_usb_send_args(s: &Settings) -> Vec<String> {
-    let gop = (s.fps.max(1) / 2).max(1);
+    let gop = (s.fps.max(1) / 3).max(1);
     let mut a = Vec::new();
-    push_common_send_args(s, gop, Some("main"), &mut a);
+    push_common_send_args(s, gop, Some("expr:gte(t,n_forced*0.333)"), &mut a);
     a.extend(
         [
             "-f",
@@ -310,6 +513,8 @@ mod tests {
             port: 5000,
             host: String::new(),
             audio: true,
+            capture: CaptureBackend::Gdigrab,
+            encoder: VideoEncoder::Libx264,
         }
     }
 
@@ -351,13 +556,27 @@ mod tests {
         let mut s = settings();
         s.fps = 60;
         let a = build_usb_send_args(&s);
-        assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "30"));
+        assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "20"));
         assert!(a.windows(2).any(|w| w[0] == "-profile:v" && w[1] == "main"));
         assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "mp4"));
         assert!(a
             .windows(2)
             .any(|w| w[0] == "-movflags" && w[1] == "frag_keyframe+empty_moov+default_base_moof"));
         assert_eq!(a.last().unwrap(), "pipe:1");
+    }
+
+    #[test]
+    fn ddagrab_and_amf_args() {
+        let mut s = settings();
+        s.fps = 60;
+        s.capture = CaptureBackend::Ddagrab;
+        s.encoder = VideoEncoder::Amf;
+        let a = build_usb_send_args(&s);
+        assert!(a.contains(&"ddagrab=framerate=60:draw_mouse=1".to_string()));
+        assert!(a.contains(&"hwdownload,format=bgra,scale=-2:'min(ih,720)',format=yuv420p".to_string()));
+        assert!(a.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_amf"));
+        assert!(a.windows(2).any(|w| w[0] == "-usage" && w[1] == "ultralowlatency"));
+        assert!(a.windows(2).any(|w| w[0] == "-forced_idr" && w[1] == "1"));
     }
 
     #[test]

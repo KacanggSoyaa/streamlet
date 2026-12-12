@@ -17,8 +17,8 @@ use eframe::egui;
 use net::LocalAddr;
 use relay::RelayServer;
 use stream::{
-    build_receive_args, build_send_args, build_usb_send_args, Mode, Settings, Source, Streamer,
-    Transport, MAX_LOG_LINES,
+    build_receive_args, build_send_args, build_usb_send_args, probe_capabilities, Capabilities,
+    CaptureBackend, Mode, Settings, Source, Streamer, Transport, VideoEncoder, MAX_LOG_LINES,
 };
 
 fn main() -> eframe::Result {
@@ -81,6 +81,9 @@ struct Studio {
     port: u16,
     host: String,
     audio: bool,
+    hw_accel: bool,
+    caps: Capabilities,
+    caps_rx: Option<std::sync::mpsc::Receiver<Capabilities>>,
     streamer: Option<Streamer>,
     relay: Option<RelayServer>,
     tunnel: Option<AdbTunnel>,
@@ -91,8 +94,17 @@ struct Studio {
 
 impl Studio {
     fn new() -> Self {
+        let ffmpeg = find_program("ffmpeg");
+        let caps_rx = ffmpeg.as_ref().map(|path| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(probe_capabilities(&path));
+            });
+            rx
+        });
         Self {
-            ffmpeg: find_program("ffmpeg"),
+            ffmpeg,
             ffplay: find_program("ffplay"),
             adb: adb::find_adb(),
             mode: Mode::Send,
@@ -112,6 +124,9 @@ impl Studio {
             port: 5000,
             host: String::new(),
             audio: true,
+            hw_accel: true,
+            caps: Capabilities::default(),
+            caps_rx,
             streamer: None,
             relay: None,
             tunnel: None,
@@ -195,6 +210,17 @@ impl Studio {
 
     fn start(&mut self) {
         self.error = None;
+        if let Some(rx) = &self.caps_rx {
+            if let Ok(c) = rx.try_recv() {
+                self.caps = c;
+                self.caps_rx = None;
+            }
+        }
+        let (capture, encoder) = if self.hw_accel {
+            (self.caps.capture, self.caps.encoder)
+        } else {
+            (CaptureBackend::Gdigrab, VideoEncoder::Libx264)
+        };
         let settings = Settings {
             mode: self.mode,
             source: self.source,
@@ -205,6 +231,8 @@ impl Studio {
             port: self.port,
             host: self.host.trim().to_string(),
             audio: self.audio,
+            capture,
+            encoder,
         };
         if settings.port == 0 {
             self.error = Some("Port must be between 1 and 65535.".into());
@@ -494,6 +522,23 @@ impl Studio {
                         .text("Bitrate"),
                 );
                 ui.checkbox(&mut self.audio, "Mirror system sound");
+                ui.checkbox(&mut self.hw_accel, "Hardware acceleration (DXGI + GPU)");
+                let pipe_label = if self.caps_rx.is_some() && self.hw_accel {
+                    "Probing DXGI capture and GPU encoder...".to_string()
+                } else {
+                    let cap = if self.hw_accel && self.source == Source::Desktop {
+                        self.caps.capture
+                    } else {
+                        CaptureBackend::Gdigrab
+                    };
+                    let enc = if self.hw_accel {
+                        self.caps.encoder
+                    } else {
+                        VideoEncoder::Libx264
+                    };
+                    format!("Pipeline: {} + {}", cap.label(), enc.label())
+                };
+                ui.label(egui::RichText::new(pipe_label).small().weak());
 
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Connection").strong());
@@ -730,6 +775,20 @@ fn hhmmss(d: Duration) -> String {
 
 impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.caps_rx {
+            match rx.try_recv() {
+                Ok(c) => {
+                    self.caps = c;
+                    self.caps_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.caps_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+            }
+        }
         self.poll_process();
         if self.streamer.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));

@@ -632,13 +632,15 @@ async function start() {
         const start = v.buffered.start(0);
         const end = v.buffered.end(v.buffered.length - 1);
         const lag = end - v.currentTime;
-        if (!joined || v.currentTime < start || lag > 3.0) {
-          v.currentTime = Math.max(start, end - 0.45);
+        if (!joined || v.currentTime < start || lag > 1.8) {
+          v.currentTime = Math.max(start, end - 0.25);
           v.playbackRate = 1.0;
           joined = true;
-        } else if (lag > 1.2) {
-          v.playbackRate = 1.08;
-        } else if (lag < 0.65) {
+        } else if (lag > 0.70) {
+          v.playbackRate = 1.10;
+        } else if (lag > 0.45) {
+          v.playbackRate = 1.04;
+        } else if (lag < 0.30) {
           v.playbackRate = 1.0;
         }
         if (!sb.updating && (v.currentTime - start) > 12) {
@@ -648,7 +650,7 @@ async function start() {
           } catch (_) {}
         }
         ensurePlaying();
-        setStatus('Live', 'live');
+        setStatus('Live (' + Math.max(0, Math.round((end - v.currentTime) * 1000)) + 'ms)', 'live');
       }
       pump();
     });
