@@ -416,7 +416,9 @@ const VIEWER_HTML: &str = r#"<!doctype html>
   html,body{margin:0;padding:0;width:100%;height:100%;background:#0a0c10;color:#eef2f7;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;touch-action:manipulation}
   #wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center}
   video{width:100%;height:100%;object-fit:contain;background:#000}
-  #hud{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;background:rgba(16,20,28,.82);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:8px 14px;transition:opacity .25s ease;max-width:94vw;flex-wrap:wrap;justify-content:center}
+  #tapSound{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(16,20,28,.88);backdrop-filter:blur(8px);border:1px solid rgba(34,197,94,.65);color:#fff;border-radius:999px;padding:12px 22px;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 8px 30px rgba(0,0,0,.5);z-index:3}
+  #tapSound.hidden{display:none}
+  #hud{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;background:rgba(16,20,28,.82);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:8px 14px;transition:opacity .25s ease;max-width:94vw;flex-wrap:wrap;justify-content:center;z-index:2}
   #hud.hidden{opacity:0;pointer-events:none}
   .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b;flex:none}
   .dot.live{background:#22c55e}
@@ -429,11 +431,12 @@ const VIEWER_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <div id="wrap">
-  <video id="v" autoplay muted playsinline></video>
+  <video id="v" autoplay playsinline></video>
+  <button id="tapSound" class="hidden">Tap anywhere to enable sound</button>
   <div id="hud">
     <span id="dot" class="dot"></span>
     <span id="status">Connecting...</span>
-    <button id="muteBtn" class="primary" style="display:none">Tap for Sound</button>
+    <button id="muteBtn" class="primary" style="display:none">Enable Sound</button>
     <button id="fsBtn">Fullscreen</button>
     <button id="reloadBtn">Reconnect</button>
   </div>
@@ -443,6 +446,7 @@ const v = document.getElementById('v');
 const hud = document.getElementById('hud');
 const dot = document.getElementById('dot');
 const statusEl = document.getElementById('status');
+const tapSound = document.getElementById('tapSound');
 const muteBtn = document.getElementById('muteBtn');
 const fsBtn = document.getElementById('fsBtn');
 const reloadBtn = document.getElementById('reloadBtn');
@@ -450,17 +454,58 @@ const reloadBtn = document.getElementById('reloadBtn');
 let hideTimer = null;
 let abortCtrl = null;
 let generation = 0;
+let hasAudio = false;
+let userWantsSound = true;
+
+function syncSoundUi() {
+  if (!hasAudio) {
+    muteBtn.style.display = 'none';
+    tapSound.classList.add('hidden');
+    return;
+  }
+  muteBtn.style.display = '';
+  if (v.muted) {
+    muteBtn.textContent = 'Enable Sound';
+    muteBtn.className = 'primary';
+    tapSound.classList.remove('hidden');
+  } else {
+    muteBtn.textContent = 'Mute';
+    muteBtn.className = '';
+    tapSound.classList.add('hidden');
+  }
+}
 
 function showHud() {
   hud.classList.remove('hidden');
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
-    if (!v.paused && (!muteBtn.style.display || muteBtn.style.display === 'none' || !v.muted)) {
+    if (!v.paused && (!hasAudio || !v.muted)) {
       hud.classList.add('hidden');
     }
   }, 3500);
 }
-document.getElementById('wrap').addEventListener('click', showHud);
+
+function enableSound() {
+  userWantsSound = true;
+  v.muted = false;
+  v.volume = 1.0;
+  v.play().then(syncSoundUi).catch(() => {});
+  syncSoundUi();
+  showHud();
+}
+
+document.getElementById('wrap').addEventListener('click', () => {
+  if (hasAudio && v.muted) {
+    enableSound();
+  } else {
+    showHud();
+  }
+});
+
+tapSound.addEventListener('click', (e) => {
+  e.stopPropagation();
+  enableSound();
+});
 
 function setStatus(text, cls) {
   statusEl.textContent = text;
@@ -469,11 +514,14 @@ function setStatus(text, cls) {
 
 muteBtn.addEventListener('click', (e) => {
   e.stopPropagation();
-  v.muted = !v.muted;
-  v.play().catch(() => {});
-  muteBtn.textContent = v.muted ? 'Tap for Sound' : 'Mute';
-  muteBtn.className = v.muted ? 'primary' : '';
-  showHud();
+  if (v.muted) {
+    enableSound();
+  } else {
+    userWantsSound = false;
+    v.muted = true;
+    syncSoundUi();
+    showHud();
+  }
 });
 
 fsBtn.addEventListener('click', (e) => {
@@ -493,6 +541,19 @@ reloadBtn.addEventListener('click', (e) => {
   e.stopPropagation();
   start();
 });
+
+async function ensurePlaying() {
+  if (!v.paused) return;
+  try {
+    v.muted = !userWantsSound;
+    v.volume = 1.0;
+    await v.play();
+  } catch (_) {
+    v.muted = true;
+    await v.play().catch(() => {});
+  }
+  syncSoundUi();
+}
 
 async function waitForReady(gen) {
   while (gen === generation) {
@@ -520,18 +581,15 @@ async function start() {
   const info = await waitForReady(gen);
   if (!info || gen !== generation) return;
 
-  if (info.hasAudio) {
-    muteBtn.style.display = '';
-    muteBtn.textContent = v.muted ? 'Tap for Sound' : 'Mute';
-    muteBtn.className = v.muted ? 'primary' : '';
-  } else {
-    muteBtn.style.display = 'none';
-  }
+  hasAudio = !!info.hasAudio;
+  v.muted = !userWantsSound;
+  v.volume = 1.0;
+  syncSoundUi();
 
   const canMse = window.MediaSource && MediaSource.isTypeSupported(info.codec);
   if (!canMse) {
     v.src = '/stream.mp4?t=' + Date.now();
-    v.play().catch(() => {});
+    await ensurePlaying();
     setStatus('Live (Direct)', 'live');
     return;
   }
@@ -554,6 +612,7 @@ async function start() {
 
     const queue = [];
     let appending = false;
+    let joined = false;
 
     function pump() {
       if (appending || sb.updating || queue.length === 0 || gen !== generation) return;
@@ -572,16 +631,23 @@ async function start() {
       if (v.buffered.length > 0) {
         const start = v.buffered.start(0);
         const end = v.buffered.end(v.buffered.length - 1);
-        if (v.currentTime < start || (end - v.currentTime) > 0.85) {
-          v.currentTime = Math.max(start, end - 0.15);
+        const lag = end - v.currentTime;
+        if (!joined || v.currentTime < start || lag > 3.0) {
+          v.currentTime = Math.max(start, end - 0.45);
+          v.playbackRate = 1.0;
+          joined = true;
+        } else if (lag > 1.2) {
+          v.playbackRate = 1.08;
+        } else if (lag < 0.65) {
+          v.playbackRate = 1.0;
         }
-        if (!sb.updating && (v.currentTime - start) > 8) {
+        if (!sb.updating && (v.currentTime - start) > 12) {
           try {
-            sb.remove(0, v.currentTime - 4);
+            sb.remove(0, v.currentTime - 6);
             return;
           } catch (_) {}
         }
-        if (v.paused) v.play().catch(() => {});
+        ensurePlaying();
         setStatus('Live', 'live');
       }
       pump();
@@ -594,7 +660,6 @@ async function start() {
         const { value, done } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
-          if (queue.length > 24) queue.splice(0, queue.length - 4);
           queue.push(value);
           pump();
         }

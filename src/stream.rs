@@ -614,4 +614,127 @@ mod tests {
             panic!("receiver was silent; sender log:\n{lines}");
         }
     }
+
+    /// Full USB relay path: WASAPI loopback + gdigrab -> fMP4 pipe -> RelayServer -> HTTP /stream.mp4.
+    /// Manual only (needs ffmpeg/ffplay + playback device).
+    #[test]
+    #[ignore = "opens audio device + loopback HTTP; run with: cargo test usb_relay_streams_system_audio -- --ignored --nocapture"]
+    fn usb_relay_streams_system_audio() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let Some(ffmpeg) = crate::find_program("ffmpeg") else {
+            println!("skipped: ffmpeg not found");
+            return;
+        };
+        let Some(ffplay) = crate::find_program("ffplay") else {
+            println!("skipped: ffplay not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join("streamlet-e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        let beep = dir.join("beep.wav");
+        let out = dir.join("usb_mirror.mp4");
+        let _ = std::fs::remove_file(&out);
+
+        let made = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=1000:duration=8",
+                "-c:a", "pcm_s16le",
+            ])
+            .arg(&beep)
+            .status()
+            .expect("generate tone");
+        assert!(made.success());
+
+        let (listener, mut relay) = crate::relay::RelayServer::bind_addr("127.0.0.1", 0, true)
+            .expect("bind relay");
+        let port = listener.local_addr().unwrap().port();
+
+        let mut s = settings();
+        s.height = 480;
+        s.kbps = 1500;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut sender = Streamer::spawn_piped_stdout(
+            &ffmpeg,
+            &build_usb_send_args(&s),
+            log.clone(),
+            true,
+        )
+        .expect("spawn usb sender");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stdin_tx, stdin_rx) = mpsc::channel();
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new()))));
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("audio thread report")
+            .expect("audio device");
+        stdin_tx
+            .send(sender.take_stdin().expect("piped stdin"))
+            .expect("hand stdin to audio thread");
+        relay.start(listener, sender.take_stdout().expect("piped stdout"), log.clone());
+
+        let mut player = Command::new(&ffplay)
+            .args(["-nodisp", "-autoexit", "-loglevel", "error"])
+            .arg(&beep)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start tone");
+        std::thread::sleep(Duration::from_millis(1800));
+
+        // Check /status.json codec string first
+        let mut status_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        status_sock
+            .write_all(b"GET /status.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut status_resp = String::new();
+        status_sock.read_to_string(&mut status_resp).unwrap();
+        println!("status.json:\n{status_resp}");
+        assert!(status_resp.contains("mp4a.40.2"), "missing mp4a in status.json: {status_resp}");
+
+        let recv = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-i", &format!("http://127.0.0.1:{port}/stream.mp4"),
+                "-t", "3", "-c", "copy",
+            ])
+            .arg(&out)
+            .status()
+            .expect("run http receiver");
+        let _ = player.kill();
+        drop(sender);
+        drop(relay);
+        assert!(recv.success(), "http receiver failed; log:\n{}", log.lock().unwrap().join("\n"));
+
+        let probe = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-i"])
+            .arg(&out)
+            .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("probe recording");
+        let text = String::from_utf8_lossy(&probe.stderr);
+        println!("probe output:\n{text}");
+        let max_line = text
+            .lines()
+            .find(|l| l.contains("max_volume"))
+            .unwrap_or_else(|| panic!("no audio stream in usb mirror:\n{text}"));
+        let db: f64 = max_line
+            .split("max_volume:")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches(" dB")
+            .parse()
+            .expect("parse max_volume");
+        println!("captured USB HTTP audio peak: {db} dB");
+        assert!(db > -50.0, "USB HTTP audio is silent: {max_line}");
+    }
 }
