@@ -2,6 +2,7 @@
 
 mod adb;
 mod audio;
+mod live_relay;
 mod net;
 mod relay;
 mod stream;
@@ -14,12 +15,20 @@ use std::time::{Duration, Instant};
 
 use adb::{AdbDevice, AdbTunnel};
 use eframe::egui;
+use live_relay::LiveRelayServer;
 use net::LocalAddr;
 use relay::RelayServer;
 use stream::{
-    build_receive_args, build_send_args, build_usb_send_args, probe_capabilities, Capabilities,
-    CaptureBackend, Mode, Settings, Source, Streamer, Transport, VideoEncoder, MAX_LOG_LINES,
+    build_receive_args, build_send_args, build_usb_live_args, build_usb_send_args,
+    probe_capabilities, Capabilities, CaptureBackend, Mode, Settings, Source, Streamer, Transport,
+    VideoEncoder, MAX_LOG_LINES,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UsbMode {
+    UltraLowLatency,
+    Compatible,
+}
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -74,6 +83,7 @@ struct Studio {
     adb_error: Option<String>,
     picked_serial: Option<String>,
     auto_open_on_device: bool,
+    usb_mode: UsbMode,
     local_addrs: Vec<LocalAddr>,
     fps: u32,
     height: u32,
@@ -86,6 +96,7 @@ struct Studio {
     caps_rx: Option<std::sync::mpsc::Receiver<Capabilities>>,
     streamer: Option<Streamer>,
     relay: Option<RelayServer>,
+    live_relay: Option<LiveRelayServer>,
     tunnel: Option<AdbTunnel>,
     started: Option<Instant>,
     log: Arc<Mutex<Vec<String>>>,
@@ -117,6 +128,7 @@ impl Studio {
             adb_error: None,
             picked_serial: None,
             auto_open_on_device: true,
+            usb_mode: UsbMode::UltraLowLatency,
             local_addrs: net::local_ipv4_addrs(),
             fps: 30,
             height: 720,
@@ -129,6 +141,7 @@ impl Studio {
             caps_rx,
             streamer: None,
             relay: None,
+            live_relay: None,
             tunnel: None,
             started: None,
             log: Arc::new(Mutex::new(Vec::new())),
@@ -190,6 +203,7 @@ impl Studio {
     fn stop(&mut self) {
         self.streamer = None;
         self.relay = None;
+        self.live_relay = None;
         self.tunnel = None;
         self.started = None;
     }
@@ -363,6 +377,57 @@ impl Studio {
                 "No ADB device selected — serving HTTP stream on port {} for USB Tethering / LAN.",
                 settings.port
             ));
+        }
+
+        if self.usb_mode == UsbMode::UltraLowLatency {
+            let (listener, mut live_relay) = match LiveRelayServer::bind(settings.port, settings.audio) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.error = Some(format!("Could not bind port {}: {e}", settings.port));
+                    return;
+                }
+            };
+
+            if settings.audio {
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let pcm_tx = live_relay.pcm_sender();
+                let log = self.log.clone();
+                std::thread::spawn(move || audio::run_pcm(ready_tx, log, move |pcm| pcm_tx.send(pcm)));
+                match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        self.error = Some(format!("System sound unavailable: {e}"));
+                        return;
+                    }
+                    Err(_) => {
+                        self.error = Some("System sound: timed out opening the playback device.".into());
+                        return;
+                    }
+                }
+            }
+
+            let args = build_usb_live_args(&settings);
+            self.push_log(format!("> {} {}", ffmpeg.display(), args.join(" ")));
+            match Streamer::spawn_piped_stdout(&ffmpeg, &args, self.log.clone(), false) {
+                Ok(mut s) => {
+                    let Some(stdout) = s.take_stdout() else {
+                        self.error = Some("Internal error: ffmpeg stdout was not piped.".into());
+                        return;
+                    };
+                    live_relay.start(listener, stdout, self.log.clone());
+                    if self.auto_open_on_device {
+                        if let (Some(adb), Some(t)) = (self.adb.clone(), tunnel.as_ref()) {
+                            self.open_on_device(adb, t.serial().to_string(), settings.port);
+                        }
+                    }
+                    self.tunnel = tunnel;
+                    self.live_relay = Some(live_relay);
+                    self.streamer = Some(s);
+                    self.started = Some(Instant::now());
+                }
+                Err(e) => self.error = Some(format!("Could not start ffmpeg: {e}")),
+            }
+            return;
         }
 
         let (listener, mut relay) = match RelayServer::bind(settings.port, settings.audio) {
@@ -592,6 +657,18 @@ impl Studio {
                         }
                     }
                     Transport::UsbCable => {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.usb_mode,
+                                UsbMode::UltraLowLatency,
+                                "Ultra-Low Latency (ADB Browser)",
+                            );
+                            ui.radio_value(
+                                &mut self.usb_mode,
+                                UsbMode::Compatible,
+                                "Compatible (VLC / Tethering)",
+                            );
+                        });
                         match &self.adb {
                             Some(p) => {
                                 ui.label(
@@ -652,13 +729,17 @@ impl Studio {
                                     &mut self.auto_open_on_device,
                                     "Auto-open viewer in phone/tablet browser",
                                 );
-                                ui.label(
-                                    egui::RichText::new(format!(
+                                let url_hint = match self.usb_mode {
+                                    UsbMode::UltraLowLatency => format!(
+                                        "USB live URL: http://127.0.0.1:{} (WebCodecs + raw PCM)",
+                                        self.port
+                                    ),
+                                    UsbMode::Compatible => format!(
                                         "USB tunnel URL: http://127.0.0.1:{} (or .../stream.mp4 in VLC/mpv)",
                                         self.port
-                                    ))
-                                    .weak(),
-                                );
+                                    ),
+                                };
+                                ui.label(egui::RichText::new(url_hint).weak());
                             } else {
                                 ui.label(
                                     egui::RichText::new(format!(

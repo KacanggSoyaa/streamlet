@@ -40,10 +40,84 @@ pub fn run(
     }
     note(&log, format!("System sound: capturing \"{device}\""));
     // Ends when ffmpeg stops reading (broken pipe).
-    if let Err(e) = pump(&capture, &event, &mut stdin) {
+    if let Err(e) = pump_stdin(&capture, &event, &mut stdin) {
         note(&log, format!("System sound stopped: {e}"));
     }
     let _ = client.stop_stream();
+}
+
+/// Runs on its own thread: captures loopback audio and emits raw 48 kHz stereo
+/// `i16le` PCM chunks into `on_pcm` until `on_pcm` returns `false`.
+pub fn run_pcm<F>(
+    ready: Sender<Result<(), String>>,
+    log: Arc<Mutex<Vec<String>>>,
+    mut on_pcm: F,
+) where
+    F: FnMut(Vec<u8>) -> bool,
+{
+    let (client, capture, event, device) = match init() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    if client.start_stream().is_err() {
+        return;
+    }
+    note(&log, format!("System sound (low-latency PCM): capturing \"{device}\""));
+    let mut queue = std::collections::VecDeque::new();
+    loop {
+        match event.wait_for_event(200) {
+            Ok(()) => {}
+            Err(WasapiError::EventTimeout) => {
+                // Keep alive check when silent by sending an empty check or continuing.
+                if !on_pcm(Vec::new()) {
+                    break;
+                }
+                continue;
+            }
+            Err(e) => {
+                note(&log, format!("System sound stopped: {e}"));
+                break;
+            }
+        }
+        loop {
+            match capture.get_next_packet_size() {
+                Ok(Some(n)) if n > 0 => {
+                    if capture.read_from_device_to_deque(&mut queue).is_err() {
+                        let _ = client.stop_stream();
+                        return;
+                    }
+                    let f32_bytes = queue.make_contiguous();
+                    let pcm_i16 = f32le_to_i16le(f32_bytes);
+                    queue.clear();
+                    if !pcm_i16.is_empty() && !on_pcm(pcm_i16) {
+                        let _ = client.stop_stream();
+                        return;
+                    }
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    let _ = client.stop_stream();
+                    return;
+                }
+            }
+        }
+    }
+    let _ = client.stop_stream();
+}
+
+pub fn f32le_to_i16le(f32_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(f32_bytes.len() / 2);
+    for chunk in f32_bytes.chunks_exact(4) {
+        let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+        let q = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
 }
 
 fn note(log: &Mutex<Vec<String>>, msg: String) {
@@ -78,7 +152,7 @@ fn init() -> Result<(AudioClient, AudioCaptureClient, wasapi::Handle, String), S
     Ok((client, capture, event, device))
 }
 
-fn pump(
+fn pump_stdin(
     capture: &AudioCaptureClient,
     event: &wasapi::Handle,
     stdin: &mut ChildStdin,
@@ -182,5 +256,18 @@ mod tests {
         let _ = std::fs::write(std::env::temp_dir().join("loopback.raw"), &data);
         println!("captured {} bytes in {elapsed:?}", data.len());
         assert!(elapsed.as_secs() >= 2, "capture aborted after {elapsed:?}");
+    }
+
+    #[test]
+    fn converts_f32le_to_i16le() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0.5f32.to_le_bytes());
+        raw.extend_from_slice(&(-1.5f32).to_le_bytes());
+        raw.extend_from_slice(&f32::NAN.to_le_bytes());
+        let out = f32le_to_i16le(&raw);
+        assert_eq!(out.len(), 6);
+        assert_eq!(i16::from_le_bytes([out[0], out[1]]), 16384);
+        assert_eq!(i16::from_le_bytes([out[2], out[3]]), -32767);
+        assert_eq!(i16::from_le_bytes([out[4], out[5]]), 0);
     }
 }

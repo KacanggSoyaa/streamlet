@@ -185,6 +185,7 @@ pub fn connect_addr(host: &str, port: u16) -> String {
 
 fn push_common_send_args(
     s: &Settings,
+    include_audio: bool,
     gop: u32,
     keyframe_expr: Option<&str>,
     a: &mut Vec<String>,
@@ -212,7 +213,7 @@ fn push_common_send_args(
     }
 
     // audio input: raw f32le stereo 48k piped from the WASAPI loopback thread
-    if s.audio {
+    if include_audio {
         a.extend(crate::audio::FFMPEG_INPUT.iter().map(|v| v.to_string()));
         a.push("pipe:0".into());
     }
@@ -314,7 +315,7 @@ fn push_common_send_args(
     }
 
     // audio encode
-    if s.audio {
+    if include_audio {
         a.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "48000"].into_iter().map(String::from));
     } else {
         a.push("-an".into());
@@ -324,7 +325,7 @@ fn push_common_send_args(
 pub fn build_send_args(s: &Settings) -> Vec<String> {
     let fps = s.fps.max(1);
     let mut a = Vec::new();
-    push_common_send_args(s, fps, Some("expr:gte(t,n_forced*1)"), &mut a);
+    push_common_send_args(s, s.audio, fps, Some("expr:gte(t,n_forced*1)"), &mut a);
 
     // mux + transport (MPEG-TS over TCP listen; receiver connects)
     a.extend(
@@ -347,18 +348,40 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
     a
 }
 
-/// Builds ffmpeg args for USB/mobile mirroring: fragmented MP4 written to `pipe:1`
-/// with ~0.33s keyframe-aligned fragments for low-latency browser MSE and VLC/mpv.
+/// Builds ffmpeg args for USB/mobile mirroring (compatible mode): fragmented MP4 written to `pipe:1`
+/// with ~0.33s keyframe-aligned fragments for MSE and VLC/mpv.
 pub fn build_usb_send_args(s: &Settings) -> Vec<String> {
     let gop = (s.fps.max(1) / 3).max(1);
     let mut a = Vec::new();
-    push_common_send_args(s, gop, Some("expr:gte(t,n_forced*0.333)"), &mut a);
+    push_common_send_args(s, s.audio, gop, Some("expr:gte(t,n_forced*0.333)"), &mut a);
     a.extend(
         [
             "-f",
             "mp4",
             "-movflags",
             "frag_keyframe+empty_moov+default_base_moof",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    a
+}
+
+/// Builds ffmpeg args for ultra-low-latency USB mirroring: raw Annex B H.264 video-only
+/// written frame-by-frame to `pipe:1` (audio is streamed directly via WASAPI PCM).
+pub fn build_usb_live_args(s: &Settings) -> Vec<String> {
+    let gop = (s.fps.max(1) / 2).max(1);
+    let mut a = Vec::new();
+    push_common_send_args(s, false, gop, Some("expr:gte(t,n_forced*0.5)"), &mut a);
+    a.extend(
+        [
+            "-bsf:v",
+            "h264_metadata=aud=insert",
+            "-f",
+            "h264",
             "-flush_packets",
             "1",
             "pipe:1",
@@ -577,6 +600,20 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_amf"));
         assert!(a.windows(2).any(|w| w[0] == "-usage" && w[1] == "ultralowlatency"));
         assert!(a.windows(2).any(|w| w[0] == "-forced_idr" && w[1] == "1"));
+    }
+
+    #[test]
+    fn usb_live_args_outputs_annex_b_video_only() {
+        let mut s = settings();
+        s.fps = 60;
+        let a = build_usb_live_args(&s);
+        assert!(a.contains(&"-an".to_string()));
+        assert!(!a.contains(&"pipe:0".to_string()));
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "-bsf:v" && w[1] == "h264_metadata=aud=insert"));
+        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "h264"));
+        assert_eq!(a.last().unwrap(), "pipe:1");
     }
 
     #[test]
