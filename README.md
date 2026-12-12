@@ -11,7 +11,7 @@ Mirror your Windows screen (and system sound) to another Windows PC on the same 
 
 ## What it does
 
-- Capture: whole desktop or one window (`gdigrab`) + optional system sound (WASAPI loopback)
+- Capture: whole desktop or one window (`gdigrab`) + optional system sound (built-in WASAPI loopback, no extra driver)
 - 30/60 fps, native/1080p/720p/480p (never upscales), 500–12000 kbps
 - H.264 veryfast + zerolatency + AAC → MPEG-TS over TCP (LAN)
 - Live log of ffmpeg/ffplay output; Stop/close kills the process
@@ -22,6 +22,6 @@ RTMP/streaming, webcam, microphone, scenes, overlays, chat, recording, saved set
 
 ## Notes
 
-- Windows only (`gdigrab`/WASAPI). Both PCs must be on the same network.
+- Windows only. Both PCs must be on the same network.
 - Window capture needs the window visible (not minimized) and can stutter while it is being dragged.
-- If system sound capture fails, check your ffmpeg has WASAPI (`ffmpeg -devices`) and confirm the default playback device is active. You can also test manually: `ffmpeg -f wasapi -loopback 1 -i default -t 2 -f null -`.
+- System sound is captured natively from the default playback device; if it fails, check that a playback device is active and that the app is allowed to use it (Windows sound settings).

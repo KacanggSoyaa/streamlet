@@ -6,6 +6,7 @@ description = "A lighter take on TikTok Live Studio: screen/window to RTMP"
 
 [dependencies]
 eframe = "0.37"
+wasapi = "0.28.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",

@@ -1,5 +1,6 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod stream;
 mod windows_list;
 
@@ -132,12 +133,41 @@ impl Studio {
                 (ffplay, build_receive_args(&settings.host, settings.port), "ffplay")
             }
         };
+
+        // Open the system-audio device before ffmpeg, so a failure is reported
+        // instead of ffmpeg hanging on an empty pipe.
+        let mut audio_out = None;
+        if settings.mode == Mode::Send && settings.audio {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || audio::run(ready_tx, stdin_rx));
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => audio_out = Some(stdin_tx),
+                Ok(Err(e)) => {
+                    self.error = Some(format!("System sound unavailable: {e}"));
+                    return;
+                }
+                Err(_) => {
+                    self.error = Some("System sound: timed out opening the playback device.".into());
+                    return;
+                }
+            }
+        }
+
         {
             let mut log = self.log.lock().unwrap();
             log.push(format!("> {} {}", program.display(), args.join(" ")));
         }
-        match Streamer::spawn(&program, &args, self.log.clone()) {
-            Ok(s) => {
+        let spawned = if audio_out.is_some() {
+            Streamer::spawn_with_stdin(&program, &args, self.log.clone())
+        } else {
+            Streamer::spawn(&program, &args, self.log.clone())
+        };
+        match spawned {
+            Ok(mut s) => {
+                if let (Some(tx), Some(stdin)) = (audio_out, s.take_stdin()) {
+                    let _ = tx.send(stdin);
+                }
                 self.streamer = Some(s);
                 self.started = Some(Instant::now());
             }

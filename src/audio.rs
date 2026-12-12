@@ -1,0 +1,135 @@
+//! System-audio capture: WASAPI loopback of the default playback device,
+//! streamed as raw f32le/48k/stereo into ffmpeg's stdin.
+
+use std::io::Write;
+use std::process::ChildStdin;
+use std::sync::mpsc::{Receiver, Sender};
+
+use wasapi::{
+    initialize_mta, AudioCaptureClient, AudioClient, Direction, SampleType, StreamMode, WaveFormat,
+};
+
+pub const RATE: usize = 48_000;
+pub const CHANNELS: usize = 2;
+/// ffmpeg input options matching what we write to its stdin.
+pub const FFMPEG_INPUT: [&str; 7] = ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"];
+
+/// Runs on its own thread: opens the loopback client, reports readiness through
+/// `ready`, waits for ffmpeg's stdin, then pumps audio until the write fails.
+pub fn run(ready: Sender<Result<(), String>>, stdin_rx: Receiver<ChildStdin>) {
+    let (client, capture, event) = match init() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    let Ok(mut stdin) = stdin_rx.recv() else {
+        return;
+    };
+    // Start only now, so no audio is queued in the pipe before ffmpeg begins.
+    if client.start_stream().is_err() {
+        return;
+    }
+    // Ends when ffmpeg stops reading (broken pipe).
+    let _ = pump(&capture, &event, &mut stdin);
+    let _ = client.stop_stream();
+}
+
+fn init() -> Result<(AudioClient, AudioCaptureClient, wasapi::Handle), String> {
+    initialize_mta()
+        .ok()
+        .map_err(|e| format!("COM: {e}"))?;
+    let mut client = AudioClient::new_default_device_client(Direction::Render)
+        .map_err(|e| format!("default playback device: {e}"))?;
+    let format = WaveFormat::new(32, 32, SampleType::Float, RATE, CHANNELS, None);
+    let (period, _min) = client.get_device_period().map_err(|e| e.to_string())?;
+    let mode = StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: period,
+    };
+    client
+        .initialize_client(&format, Direction::Capture, mode, None)
+        .map_err(|e| format!("loopback: {e}"))?;
+    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+    let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
+    Ok((client, capture, event))
+}
+
+fn pump(
+    capture: &AudioCaptureClient,
+    event: &wasapi::Handle,
+    stdin: &mut ChildStdin,
+) -> std::io::Result<()> {
+    let mut queue = std::collections::VecDeque::new();
+    loop {
+        event
+            .wait_for_event(1000)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        loop {
+            match capture.get_next_packet_size() {
+                Ok(Some(n)) if n > 0 => {
+                    if capture.read_from_device_to_deque(&mut queue).is_err() {
+                        return Ok(());
+                    }
+                    let (a, b) = queue.as_slices();
+                    stdin.write_all(a)?;
+                    stdin.write_all(b)?;
+                    stdin.flush()?;
+                    queue.clear();
+                }
+                Ok(_) => break,
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Opens the loopback device and captures for `limit`. Returns raw f32le bytes.
+#[cfg(test)]
+pub fn capture_for(limit: std::time::Duration) -> Result<Vec<u8>, String> {
+    let (client, capture, event) = init()?;
+    client.start_stream().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    let started = std::time::Instant::now();
+    while started.elapsed() < limit {
+        event.wait_for_event(500).map_err(|e| e.to_string())?;
+        loop {
+            match capture.get_next_packet_size() {
+                Ok(Some(n)) if n > 0 => {
+                    capture
+                        .read_from_device_to_deque(&mut queue)
+                        .map_err(|e| e.to_string())?;
+                    out.extend(queue.drain(..));
+                }
+                Ok(_) => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    let _ = client.stop_stream();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captures 1s of system audio to %TEMP%\loopback.raw for inspection.
+    /// Skips (passes) when the machine has no playback device.
+    #[test]
+    fn loopback_streams_audio() {
+        let data = match capture_for(std::time::Duration::from_secs(1)) {
+            Ok(d) => d,
+            Err(e) => {
+                println!("skipped, no audio device: {e}");
+                return;
+            }
+        };
+        let _ = std::fs::write(std::env::temp_dir().join("loopback.raw"), &data);
+        println!("captured {} bytes", data.len());
+        assert!(data.len() > RATE * 4, "no audio data captured");
+    }
+}

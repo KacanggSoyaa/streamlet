@@ -62,6 +62,7 @@ pub fn local_ip_hint() -> String {
 
 pub fn build_send_args(s: &Settings) -> Vec<String> {
     let fps = s.fps.max(1);
+    let audio = s.audio;
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin"]
         .iter()
         .map(|v| v.to_string())
@@ -76,13 +77,10 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
         Source::Window => format!("title={}", s.window_title),
     });
 
-    // audio input (system output via WASAPI loopback)
-    if s.audio {
-        a.extend(
-            ["-f", "wasapi", "-loopback", "1", "-i", "default"]
-                .into_iter()
-                .map(String::from),
-        );
+    // audio input: raw f32le stereo 48k piped from the WASAPI loopback thread
+    if audio {
+        a.extend(crate::audio::FFMPEG_INPUT.iter().map(|v| v.to_string()));
+        a.push("pipe:0".into());
     }
 
     // video encode
@@ -149,6 +147,7 @@ pub fn build_receive_args(host: &str, port: u16) -> Vec<String> {
 
 pub struct Streamer {
     child: Child,
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl Streamer {
@@ -157,9 +156,31 @@ impl Streamer {
         args: &[String],
         log: Arc<Mutex<Vec<String>>>,
     ) -> std::io::Result<Self> {
+        Self::spawn_inner(program, args, log, false)
+    }
+
+    /// Same, but keeps stdin open so the caller can feed PCM into `pipe:0`.
+    pub fn spawn_with_stdin(
+        program: &Path,
+        args: &[String],
+        log: Arc<Mutex<Vec<String>>>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_inner(program, args, log, true)
+    }
+
+    fn spawn_inner(
+        program: &Path,
+        args: &[String],
+        log: Arc<Mutex<Vec<String>>>,
+        pipe_stdin: bool,
+    ) -> std::io::Result<Self> {
         let mut cmd = Command::new(program);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if pipe_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -169,6 +190,7 @@ impl Streamer {
         }
 
         let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
         let stderr = child.stderr.take().expect("stderr is piped");
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -184,7 +206,12 @@ impl Streamer {
             }
         });
 
-        Ok(Self { child })
+        Ok(Self { child, stdin })
+    }
+
+    /// Hands the ffmpeg stdin to the audio thread. `None` if stdin isn't piped.
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.stdin.take()
     }
 
     /// Returns the exit status once the process is gone.
@@ -228,7 +255,8 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "30"));
         assert!(a.windows(2).any(|w| w[0] == "-bf" && w[1] == "0"));
         assert!(a.windows(2).any(|w| w[0] == "-threads" && w[1] == thread_cap().to_string()));
-        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "wasapi"));
+        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "f32le"));
+        assert!(a.contains(&"pipe:0".to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
         assert_eq!(a.last().unwrap(), "tcp://0.0.0.0:5000?listen=1");
         assert!(thread_cap() >= 2);
@@ -246,7 +274,8 @@ mod tests {
         assert!(a.contains(&"format=yuv420p".to_string()));
         assert!(!a.iter().any(|v| v.starts_with("scale=")));
         assert!(a.contains(&"-an".to_string()));
-        assert!(!a.contains(&"wasapi".to_string()));
+        assert!(!a.contains(&"f32le".to_string()));
+        assert!(!a.contains(&"pipe:0".to_string()));
     }
 
     #[test]
