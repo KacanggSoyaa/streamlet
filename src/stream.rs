@@ -1,6 +1,5 @@
-//! ffmpeg command building + the child process that pushes it.
-
-use std::io::{BufRead, BufReader};
+﻿use std::io::{BufRead, BufReader};
+use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,24 +12,24 @@ pub enum Source {
     Window,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Send,
+    Receive,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub mode: Mode,
     pub source: Source,
     pub window_title: String,
     pub fps: u32,
     /// 0 = keep the source height.
     pub height: u32,
     pub kbps: u32,
-    pub url: String,
-    pub key: String,
-}
-
-pub fn target_url(url: &str, key: &str) -> String {
-    format!(
-        "{}/{}",
-        url.trim().trim_end_matches('/'),
-        key.trim().trim_start_matches('/')
-    )
+    pub port: u16,
+    pub host: String,
+    pub audio: bool,
 }
 
 /// x264 defaults to 1.5x the logical cores and happily eats every one of them,
@@ -40,40 +39,62 @@ fn thread_cap() -> usize {
     (cores / 2).max(2)
 }
 
-pub fn build_args(s: &Settings) -> Vec<String> {
+pub fn listen_addr(port: u16) -> String {
+    format!("tcp://0.0.0.0:{port}?listen=1")
+}
+
+pub fn connect_addr(host: &str, port: u16) -> String {
+    let host = host.trim();
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    format!("tcp://{host}:{port}")
+}
+
+pub fn local_ip_hint() -> String {
+    // No packets sent; connect() just picks the outbound interface.
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "your-lan-ip".into())
+}
+
+pub fn build_send_args(s: &Settings) -> Vec<String> {
     let fps = s.fps.max(1);
-    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin", "-f", "gdigrab"]
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin"]
         .iter()
         .map(|v| v.to_string())
         .collect();
-    a.push("-framerate".into());
+
+    // video input
+    a.extend(["-f", "gdigrab", "-framerate"].into_iter().map(String::from));
     a.push(fps.to_string());
     a.push("-i".into());
-
     a.push(match s.source {
         Source::Desktop => "desktop".into(),
         Source::Window => format!("title={}", s.window_title),
     });
 
-    // Cap the height, never upscale a smaller source.
+    // audio input (system output via WASAPI loopback)
+    if s.audio {
+        a.extend(
+            ["-f", "wasapi", "-loopback", "1", "-i", "default"]
+                .into_iter()
+                .map(String::from),
+        );
+    }
+
+    // video encode
     a.push("-vf".into());
     a.push(if s.height == 0 {
         "format=yuv420p".to_string()
     } else {
         format!("scale=-2:'min(ih,{})',format=yuv420p", s.height)
     });
-
     let kbps = s.kbps.max(100);
-    let gop = fps * 2;
-    for v in [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-tune",
-        "zerolatency",
-        "-b:v",
-    ] {
+    let gop = fps; // 1s keyframe interval so a joining receiver can decode quickly
+    for v in ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-bf", "0", "-b:v"] {
         a.push(v.into());
     }
     a.push(kbps.to_string());
@@ -87,10 +108,43 @@ pub fn build_args(s: &Settings) -> Vec<String> {
     a.push(gop.to_string());
     a.push("-threads".into());
     a.push(thread_cap().to_string());
-    a.push("-f".into());
-    a.push("flv".into());
-    a.push(target_url(&s.url, &s.key));
+
+    // audio encode
+    if s.audio {
+        a.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "48000"].into_iter().map(String::from));
+    } else {
+        a.push("-an".into());
+    }
+
+    // mux + transport (MPEG-TS over TCP listen; receiver connects)
+    a.extend(
+        ["-muxdelay", "0", "-muxpreload", "0", "-mpegts_flags", "resend_headers", "-f", "mpegts"]
+            .into_iter()
+            .map(String::from),
+    );
+    a.push(listen_addr(s.port));
     a
+}
+
+pub fn build_receive_args(host: &str, port: u16) -> Vec<String> {
+    [
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-framedrop",
+        "-analyzeduration",
+        "500000",
+        "-probesize",
+        "500000",
+        "-f",
+        "mpegts",
+        "-i",
+        &connect_addr(host, port),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 pub struct Streamer {
@@ -99,11 +153,11 @@ pub struct Streamer {
 
 impl Streamer {
     pub fn spawn(
-        ffmpeg: &Path,
+        program: &Path,
         args: &[String],
         log: Arc<Mutex<Vec<String>>>,
     ) -> std::io::Result<Self> {
-        let mut cmd = Command::new(ffmpeg);
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -133,7 +187,7 @@ impl Streamer {
         Ok(Self { child })
     }
 
-    /// Returns the exit status once ffmpeg is gone.
+    /// Returns the exit status once the process is gone.
     pub fn poll(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
@@ -152,45 +206,59 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
+            mode: Mode::Send,
             source: Source::Desktop,
             window_title: String::new(),
             fps: 30,
             height: 720,
             kbps: 4000,
-            url: "rtmp://push.example.com/live/".into(),
-            key: "/stream-abc".into(),
+            port: 5000,
+            host: String::new(),
+            audio: true,
         }
     }
 
     #[test]
-    fn desktop_args() {
-        let a = build_args(&settings());
-        assert_eq!(a.last().unwrap(), "rtmp://push.example.com/live/stream-abc");
+    fn desktop_send_args() {
+        let a = build_send_args(&settings());
         assert!(a.contains(&"desktop".to_string()));
         assert!(a.contains(&"scale=-2:'min(ih,720)',format=yuv420p".to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-b:v" && w[1] == "4000"));
-        assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "60"));
-        assert!(a
-            .windows(2)
-            .any(|w| w[0] == "-threads" && w[1] == thread_cap().to_string()));
+        assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "30"));
+        assert!(a.windows(2).any(|w| w[0] == "-bf" && w[1] == "0"));
+        assert!(a.windows(2).any(|w| w[0] == "-threads" && w[1] == thread_cap().to_string()));
+        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "wasapi"));
+        assert!(a.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
+        assert_eq!(a.last().unwrap(), "tcp://0.0.0.0:5000?listen=1");
         assert!(thread_cap() >= 2);
     }
 
     #[test]
-    fn window_and_native_height() {
+    fn window_native_no_audio() {
         let mut s = settings();
         s.source = Source::Window;
         s.window_title = "Notepad".into();
         s.height = 0;
-        let a = build_args(&s);
+        s.audio = false;
+        let a = build_send_args(&s);
         assert!(a.contains(&"title=Notepad".to_string()));
         assert!(a.contains(&"format=yuv420p".to_string()));
         assert!(!a.iter().any(|v| v.starts_with("scale=")));
+        assert!(a.contains(&"-an".to_string()));
+        assert!(!a.contains(&"wasapi".to_string()));
     }
 
     #[test]
-    fn url_join_handles_stray_slashes() {
-        assert_eq!(target_url("rtmp://a/b", "k"), "rtmp://a/b/k");
-        assert_eq!(target_url("rtmp://a/b//", "//k"), "rtmp://a/b/k");
+    fn receive_args() {
+        let a = build_receive_args("192.168.1.5", 5000);
+        assert!(a.contains(&"tcp://192.168.1.5:5000".to_string()));
+        assert!(a.contains(&"-fflags".to_string()));
+        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
+    }
+
+    #[test]
+    fn connect_addr_defaults() {
+        assert_eq!(connect_addr("", 5000), "tcp://127.0.0.1:5000");
+        assert_eq!(connect_addr(" 10.0.0.2 ", 6000), "tcp://10.0.0.2:6000");
     }
 }

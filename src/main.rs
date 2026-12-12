@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod stream;
 mod windows_list;
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use stream::{build_args, Settings, Source, Streamer, MAX_LOG_LINES};
+use stream::{build_receive_args, build_send_args, local_ip_hint, Mode, Settings, Source, Streamer, MAX_LOG_LINES};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -28,37 +28,41 @@ fn main() -> eframe::Result {
 const FPS: [u32; 2] = [30, 60];
 const HEIGHTS: [u32; 4] = [0, 1080, 720, 480];
 
-fn find_ffmpeg() -> Option<PathBuf> {
+fn find_program(name: &str) -> Option<PathBuf> {
+    let exe = format!("{name}.exe");
     let mut next_to_exe = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            next_to_exe.push(dir.join("ffmpeg.exe"));
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(dir) = current.parent() {
+            next_to_exe.push(dir.join(&exe));
         }
     }
-    next_to_exe.push(PathBuf::from("ffmpeg.exe"));
+    next_to_exe.push(PathBuf::from(&exe));
     if let Some(found) = next_to_exe.into_iter().find(|p| p.is_file()) {
         return Some(found);
     }
-    let on_path = std::process::Command::new("ffmpeg")
+    let on_path = std::process::Command::new(name)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    on_path.then(|| PathBuf::from("ffmpeg"))
+    on_path.then(|| PathBuf::from(name))
 }
 
 struct Studio {
     ffmpeg: Option<PathBuf>,
+    ffplay: Option<PathBuf>,
+    mode: Mode,
     source: Source,
     titles: Vec<String>,
     picked: Option<String>,
     fps: u32,
     height: u32,
     kbps: u32,
-    url: String,
-    key: String,
+    port: u16,
+    host: String,
+    audio: bool,
     streamer: Option<Streamer>,
     started: Option<Instant>,
     log: Arc<Mutex<Vec<String>>>,
@@ -68,15 +72,18 @@ struct Studio {
 impl Studio {
     fn new() -> Self {
         Self {
-            ffmpeg: find_ffmpeg(),
+            ffmpeg: find_program("ffmpeg"),
+            ffplay: find_program("ffplay"),
+            mode: Mode::Send,
             source: Source::Desktop,
             titles: windows_list::window_titles(),
             picked: None,
             fps: 30,
             height: 720,
             kbps: 4000,
-            url: String::new(),
-            key: String::new(),
+            port: 5000,
+            host: String::new(),
+            audio: true,
             streamer: None,
             started: None,
             log: Arc::new(Mutex::new(Vec::new())),
@@ -87,44 +94,72 @@ impl Studio {
     fn start(&mut self) {
         self.error = None;
         let settings = Settings {
+            mode: self.mode,
             source: self.source,
             window_title: self.picked.clone().unwrap_or_default(),
             fps: self.fps,
             height: self.height,
             kbps: self.kbps,
-            url: self.url.trim().to_string(),
-            key: self.key.trim().to_string(),
+            port: self.port,
+            host: self.host.trim().to_string(),
+            audio: self.audio,
         };
-        if settings.url.is_empty() || settings.key.is_empty() {
-            self.error = Some("Both the RTMP server URL and the stream key are required.".into());
+        if settings.port == 0 {
+            self.error = Some("Port must be between 1 and 65535.".into());
             return;
         }
-        if settings.source == Source::Window && settings.window_title.is_empty() {
-            self.error = Some("Pick the window you want to capture.".into());
-            return;
-        }
-        let Some(ffmpeg) = self.ffmpeg.clone() else {
-            self.error = Some("ffmpeg not found. See the note at the top.".into());
-            return;
+        let (program, args, label) = match settings.mode {
+            Mode::Send => {
+                if settings.source == Source::Window && settings.window_title.is_empty() {
+                    self.error = Some("Pick the window you want to capture.".into());
+                    return;
+                }
+                let Some(ffmpeg) = self.ffmpeg.clone() else {
+                    self.error = Some("ffmpeg not found. Put ffmpeg.exe next to this app or on PATH.".into());
+                    return;
+                };
+                (ffmpeg, build_send_args(&settings), "ffmpeg")
+            }
+            Mode::Receive => {
+                if settings.host.is_empty() {
+                    self.error = Some("Enter the sender's IP address.".into());
+                    return;
+                }
+                let Some(ffplay) = self.ffplay.clone() else {
+                    self.error = Some("ffplay not found (it ships with ffmpeg). Put ffplay.exe next to this app or on PATH.".into());
+                    return;
+                };
+                (ffplay, build_receive_args(&settings.host, settings.port), "ffplay")
+            }
         };
-        match Streamer::spawn(&ffmpeg, &build_args(&settings), self.log.clone()) {
+        {
+            let mut log = self.log.lock().unwrap();
+            log.push(format!("> {} {}", program.display(), args.join(" ")));
+        }
+        match Streamer::spawn(&program, &args, self.log.clone()) {
             Ok(s) => {
                 self.streamer = Some(s);
                 self.started = Some(Instant::now());
             }
-            Err(e) => self.error = Some(format!("Could not start ffmpeg: {e}")),
+            Err(e) => self.error = Some(format!("Could not start {label}: {e}")),
         }
     }
 
-    fn poll_ffmpeg(&mut self) {
+    fn poll_process(&mut self) {
         let Some(status) = self.streamer.as_mut().and_then(Streamer::poll) else {
             return;
         };
         self.streamer = None;
         self.started = None;
-        self.error = Some(format!(
-            "ffmpeg stopped ({status}) — usually a wrong URL/key, or the captured window closed. See the log."
-        ));
+        let msg = match self.mode {
+            Mode::Send => format!(
+                "ffmpeg stopped ({status}) — see the log. Common causes: receiver disconnected, system-audio capture failed (try turning off 'Mirror system sound'), or the captured window closed."
+            ),
+            Mode::Receive => format!(
+                "ffplay stopped ({status}) — could not connect, or the sender stopped. See the log."
+            ),
+        };
+        self.error = Some(msg);
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -132,7 +167,7 @@ impl Studio {
 
         match &self.ffmpeg {
             Some(p) => {
-                ui.label(egui::RichText::new(format!("engine: {}", p.display())).weak());
+                ui.label(egui::RichText::new(format!("ffmpeg: {}", p.display())).weak());
             }
             None => {
                 ui.label(
@@ -143,83 +178,117 @@ impl Studio {
                 );
             }
         }
+        if self.mode == Mode::Receive {
+            match &self.ffplay {
+                Some(p) => {
+                    ui.label(egui::RichText::new(format!("ffplay: {}", p.display())).weak());
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(
+                            "ffplay not found — needed to view a mirror (ships with ffmpeg)",
+                        )
+                        .color(egui::Color32::from_rgb(230, 80, 60)),
+                    );
+                }
+            }
+        }
 
         ui.add_enabled_ui(!live, |ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Capture").strong());
+            ui.label(egui::RichText::new("Mode").strong());
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.source, Source::Desktop, "Whole screen");
-                ui.radio_value(&mut self.source, Source::Window, "A window");
+                ui.radio_value(&mut self.mode, Mode::Send, "Send (this screen)");
+                ui.radio_value(&mut self.mode, Mode::Receive, "Receive (watch)");
             });
-            if self.source == Source::Window {
-                let titles = self.titles.clone();
-                let mut picked = self.picked.clone();
+
+            if self.mode == Mode::Send {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Capture").strong());
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("window-picker")
-                        .width(300.0)
-                        .selected_text(picked.clone().unwrap_or_else(|| "Choose a window".into()))
-                        .show_ui(ui, |ui| {
-                            for t in &titles {
-                                let selected = picked.as_deref() == Some(t.as_str());
-                                if ui.selectable_label(selected, t).clicked() {
-                                    picked = Some(t.clone());
+                    ui.radio_value(&mut self.source, Source::Desktop, "Whole screen");
+                    ui.radio_value(&mut self.source, Source::Window, "A window");
+                });
+                if self.source == Source::Window {
+                    let titles = self.titles.clone();
+                    let mut picked = self.picked.clone();
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("window-picker")
+                            .width(300.0)
+                            .selected_text(picked.clone().unwrap_or_else(|| "Choose a window".into()))
+                            .show_ui(ui, |ui| {
+                                for t in &titles {
+                                    let selected = picked.as_deref() == Some(t.as_str());
+                                    if ui.selectable_label(selected, t).clicked() {
+                                        picked = Some(t.clone());
+                                    }
                                 }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            self.titles = windows_list::window_titles();
+                        }
+                    });
+                    self.picked = picked;
+                }
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Quality").strong());
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("fps")
+                        .selected_text(format!("{} fps", self.fps))
+                        .show_ui(ui, |ui| {
+                            for f in FPS {
+                                ui.selectable_value(&mut self.fps, f, format!("{f} fps"));
                             }
                         });
-                    if ui.button("Refresh").clicked() {
-                        self.titles = windows_list::window_titles();
-                    }
+                    egui::ComboBox::from_id_salt("height")
+                        .selected_text(height_label(self.height))
+                        .show_ui(ui, |ui| {
+                            for h in HEIGHTS {
+                                ui.selectable_value(&mut self.height, h, height_label(h));
+                            }
+                        });
                 });
-                self.picked = picked;
+                ui.add(
+                    egui::Slider::new(&mut self.kbps, 500..=12000)
+                        .suffix(" kbps")
+                        .text("Bitrate"),
+                );
+                ui.checkbox(&mut self.audio, "Mirror system sound");
             }
 
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Quality").strong());
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("fps")
-                    .selected_text(format!("{} fps", self.fps))
-                    .show_ui(ui, |ui| {
-                        for f in FPS {
-                            ui.selectable_value(&mut self.fps, f, format!("{f} fps"));
-                        }
-                    });
-                egui::ComboBox::from_id_salt("height")
-                    .selected_text(height_label(self.height))
-                    .show_ui(ui, |ui| {
-                        for h in HEIGHTS {
-                            ui.selectable_value(&mut self.height, h, height_label(h));
-                        }
-                    });
-            });
-            ui.add(
-                egui::Slider::new(&mut self.kbps, 500..=12000)
-                    .suffix(" kbps")
-                    .text("Bitrate"),
-            );
-
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("Stream").strong());
-            ui.add(
-                egui::TextEdit::singleline(&mut self.url)
-                    .hint_text("rtmp:// server URL")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.key)
-                    .hint_text("stream key")
-                    .password(true)
-                    .desired_width(f32::INFINITY),
-            );
+            ui.label(egui::RichText::new("Connection (same Wi-Fi)").strong());
+            if self.mode == Mode::Send {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "On the other PC choose Receive and enter this IP: {}",
+                        local_ip_hint()
+                    ))
+                    .weak(),
+                );
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.host)
+                        .hint_text("Sender IP (e.g. 192.168.1.5)")
+                        .desired_width(f32::INFINITY),
+                );
+            }
+            ui.add(egui::Slider::new(&mut self.port, 1..=65535).text("Port"));
         });
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let go = egui::Button::new(egui::RichText::new("Go Live").strong())
-                .fill(egui::Color32::from_rgb(31, 140, 80));
-            if ui
-                .add_enabled(!live && self.ffmpeg.is_some(), go)
-                .clicked()
-            {
+            let (label, color) = match self.mode {
+                Mode::Send => ("Start Mirroring", egui::Color32::from_rgb(31, 140, 80)),
+                Mode::Receive => ("Connect", egui::Color32::from_rgb(31, 140, 80)),
+            };
+            let go = egui::Button::new(egui::RichText::new(label).strong()).fill(color);
+            let ready = match self.mode {
+                Mode::Send => self.ffmpeg.is_some(),
+                Mode::Receive => self.ffplay.is_some(),
+            };
+            if ui.add_enabled(!live && ready, go).clicked() {
                 self.start();
             }
             let stop = egui::Button::new(egui::RichText::new("Stop").strong())
@@ -249,7 +318,7 @@ impl Studio {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 if lines.is_empty() {
-                    ui.label(egui::RichText::new("ffmpeg output appears here.").weak());
+                    ui.label(egui::RichText::new("ffmpeg/ffplay output appears here.").weak());
                 }
                 for line in &lines {
                     ui.monospace(line);
@@ -273,7 +342,7 @@ fn hhmmss(d: Duration) -> String {
 
 impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_ffmpeg();
+        self.poll_process();
         if self.streamer.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -283,12 +352,18 @@ impl eframe::App for Studio {
             ui.heading("Streamlet");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 match self.started {
-                    Some(start) => ui.label(
-                        egui::RichText::new(format!("LIVE {}", hhmmss(start.elapsed())))
-                            .color(egui::Color32::from_rgb(255, 60, 80))
-                            .strong(),
-                    ),
-                    None => ui.label(egui::RichText::new("offline").weak()),
+                    Some(start) => {
+                        let label = match self.mode {
+                            Mode::Send => "MIRRORING (waiting for receiver)",
+                            Mode::Receive => "CONNECTED",
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{label} {}", hhmmss(start.elapsed())))
+                                .color(egui::Color32::from_rgb(255, 60, 80))
+                                .strong(),
+                        )
+                    }
+                    None => ui.label(egui::RichText::new("idle").weak()),
                 };
             });
         });
