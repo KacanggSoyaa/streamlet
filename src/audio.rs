@@ -22,7 +22,9 @@ pub const FFMPEG_INPUT: [&str; 7] = ["-f", "f32le", "-ar", "48000", "-ac", "2", 
 const FRAME_BYTES: usize = CHANNELS * 4;
 /// How far a source may run ahead (or behind) before it is trimmed: 500 ms.
 const MAX_BACKLOG_FRAMES: usize = RATE / 2;
-/// Short tick so a busy microphone is never held back by a silent speaker.
+/// How often the loop wakes at most. The real fix for the microphone is the
+/// 100 ms ring below: a late tick (the Windows timer is ~15.6 ms) must not
+/// overflow the device buffer, or audio is silently cut.
 /// shortcut: polling instead of waiting on both devices, revisit if idle CPU matters.
 const WAIT_MS: u32 = 20;
 
@@ -157,9 +159,13 @@ impl Tap {
         };
         let format = WaveFormat::new(32, 32, SampleType::Float, RATE, CHANNELS, None);
         let (period, _min) = client.get_device_period().map_err(|e| e.to_string())?;
+        // A 100 ms ring instead of one period: a late tick (the Windows timer is
+        // ~15.6 ms) must not overflow the device buffer, which silently cut ~20%
+        // of the microphone signal. The loop still drains on every tick, so this
+        // costs no latency, only headroom.
         let mode = StreamMode::EventsShared {
             autoconvert: true,
-            buffer_duration_hns: period,
+            buffer_duration_hns: period.saturating_mul(10),
         };
         client
             .initialize_client(&format, Direction::Capture, mode, None)
@@ -246,9 +252,16 @@ impl Mixer {
     /// Waits briefly, then returns the next block of mixed f32le bytes. Empty
     /// when less than one frame of wall-clock time has passed.
     pub fn next(&mut self) -> Result<Vec<u8>, String> {
-        match self.taps[0].event.wait_for_event(WAIT_MS) {
-            Ok(()) | Err(WasapiError::EventTimeout) => {}
-            Err(e) => return Err(e.to_string()),
+        // Wait on the last tap: when a microphone is present it is the last one
+        // and it always produces packets, so the loop keeps the cadence of a
+        // live device. The speaker's loopback goes silent with nothing playing,
+        // and waiting on it made every tick fall back to the Windows timer
+        // (~31 ms), which overflowed the microphone's ring buffer and cut audio.
+        if let Some(tap) = self.taps.last() {
+            match tap.event.wait_for_event(WAIT_MS) {
+                Ok(()) | Err(WasapiError::EventTimeout) => {}
+                Err(e) => return Err(e.to_string()),
+            }
         }
         for (tap, queue) in self.taps.iter().zip(self.queues.iter_mut()) {
             tap.drain(queue);
@@ -543,8 +556,89 @@ mod tests {
         }
     }
 
+    /// Plays a tone through the speakers, captures it through the microphone and
+    /// checks the mix for the long zero runs a starved device leaves behind (the
+    /// bug was ~7 ms of silence per 31 ms block). Needs speakers + a mic whose
+    /// name contains "Realtek"; ignored because it needs both.
     #[test]
-    fn converts_f32le_to_i16le() {        let mut raw = Vec::new();
+    #[ignore = "needs speakers and a Realtek microphone"]
+    fn mic_output_has_no_dropouts() {
+        use std::process::{Command, Stdio};
+
+        let Some(mic) = input_names().into_iter().find(|n| n.contains("Realtek")) else {
+            println!("skipped, no Realtek microphone");
+            return;
+        };
+        let dir = std::env::temp_dir().join("streamlet-mix");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let made = Command::new("ffmpeg")
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=1000:duration=6", "-af", "volume=0.3", "-c:a", "pcm_s16le",
+            ])
+            .arg(&wav)
+            .status()
+            .expect("generate tone");
+        assert!(made.success());
+        let mut player = Command::new("ffplay")
+            .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+            .arg(&wav)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("play tone");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+
+        let mut mixer = Mixer::open(&Source::Mic(Some(mic))).unwrap();
+        mixer.start();
+        let started = Instant::now();
+        let mut frames = 0usize;
+        let mut zeros = 0usize;
+        let mut run = 0usize;
+        let mut longest = 0usize;
+        while started.elapsed() < std::time::Duration::from_secs(3) {
+            let Ok(block) = mixer.next() else { break };
+            frames += block.len() / FRAME_BYTES;
+            for c in block.chunks_exact(4) {
+                let s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if s == 0.0 {
+                    zeros += 1;
+                    run += 1;
+                    longest = longest.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        mixer.stop();
+        let _ = player.kill();
+        println!(
+            "{frames} frames, {zeros} zero samples ({:.2}%), longest zero run {longest} frames",
+            zeros as f64 * 100.0 / (frames * CHANNELS) as f64
+        );
+        assert!(frames > 0, "no audio captured");
+        // 200 frames is 4 ms; the starved version left runs of several hundred.
+        assert!(longest < 200, "audio drops out: {longest} silent frames in a row");
+    }
+
+    /// The mixer can wake as late as ~31 ms (the Windows timer). A device ring
+    /// shorter than that silently drops everything produced in between, which is
+    /// what garbled the microphone: it was one 10 ms period.
+    #[test]
+    #[ignore = "needs an audio device"]
+    fn device_ring_survives_a_late_tick() {
+        for loopback in [true, false] {
+            let tap = Tap::open(loopback, None).unwrap();
+            let frames = tap.client.get_buffer_size().unwrap() as usize;
+            let ms = frames * 1000 / RATE;
+            println!("\"{}\": {frames} frames (~{ms} ms)", tap.name);
+            assert!(ms >= 50, "\"{}\": ring only holds {ms} ms", tap.name);
+        }
+    }
+
+    #[test]
+    fn converts_f32le_to_i16le() {
+        let mut raw = Vec::new();
         raw.extend_from_slice(&0.5f32.to_le_bytes());
         raw.extend_from_slice(&(-1.5f32).to_le_bytes());
         raw.extend_from_slice(&f32::NAN.to_le_bytes());
