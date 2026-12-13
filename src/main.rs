@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adb;
 mod audio;
@@ -92,6 +92,9 @@ struct Studio {
     port: u16,
     host: String,
     audio: bool,
+    mic: bool,
+    mic_device: Option<String>,
+    mics: Vec<String>,
     hw_accel: bool,
     caps: Capabilities,
     caps_rx: Option<std::sync::mpsc::Receiver<Capabilities>>,
@@ -115,6 +118,8 @@ impl Studio {
             });
             rx
         });
+        let mics = audio::input_names();
+        let mic_device = audio::preferred_input(&mics);
         Self {
             ffmpeg,
             ffplay: find_program("ffplay"),
@@ -138,6 +143,9 @@ impl Studio {
             port: 5000,
             host: String::new(),
             audio: true,
+            mic: false,
+            mic_device,
+            mics,
             hw_accel: true,
             caps: Capabilities::default(),
             caps_rx,
@@ -247,6 +255,8 @@ impl Studio {
             port: self.port,
             host: self.host.trim().to_string(),
             audio: self.audio,
+            mic: self.mic,
+            mic_device: self.mic_device.clone(),
             capture,
             encoder,
         };
@@ -312,27 +322,30 @@ impl Studio {
         }
     }
 
-    fn open_audio_pipe(&mut self) -> Result<std::sync::mpsc::Sender<std::process::ChildStdin>, ()> {
+    fn open_audio_pipe(
+        &mut self,
+        source: audio::Source,
+    ) -> Result<std::sync::mpsc::Sender<std::process::ChildStdin>, ()> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
         let log = self.log.clone();
-        std::thread::spawn(move || audio::run(ready_tx, stdin_rx, log));
+        std::thread::spawn(move || audio::run(ready_tx, stdin_rx, log, source));
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(stdin_tx),
             Ok(Err(e)) => {
-                self.error = Some(format!("System sound unavailable: {e}"));
+                self.error = Some(format!("Audio unavailable: {e}"));
                 Err(())
             }
             Err(_) => {
-                self.error = Some("System sound: timed out opening the playback device.".into());
+                self.error = Some("Audio: timed out opening the capture device.".into());
                 Err(())
             }
         }
     }
 
     fn start_network_send(&mut self, ffmpeg: PathBuf, settings: Settings, args: Vec<String>) {
-        let audio_out = if settings.audio {
-            match self.open_audio_pipe() {
+        let audio_out = if settings.audio || settings.mic {
+            match self.open_audio_pipe(audio_source(&settings)) {
                 Ok(tx) => Some(tx),
                 Err(()) => return,
             }
@@ -403,19 +416,22 @@ impl Studio {
                 }
             };
 
-            if settings.audio {
+            if settings.audio || settings.mic {
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
                 let pcm_tx = live_relay.pcm_sender();
                 let log = self.log.clone();
-                std::thread::spawn(move || audio::run_pcm(ready_tx, log, move |pcm| pcm_tx.send(pcm)));
+                let source = audio_source(&settings);
+                std::thread::spawn(move || {
+                    audio::run_pcm(ready_tx, log, source, move |pcm| pcm_tx.send(pcm))
+                });
                 match ready_rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        self.error = Some(format!("System sound unavailable: {e}"));
+                        self.error = Some(format!("Audio unavailable: {e}"));
                         return;
                     }
                     Err(_) => {
-                        self.error = Some("System sound: timed out opening the playback device.".into());
+                        self.error = Some("Audio: timed out opening the capture device.".into());
                         return;
                     }
                 }
@@ -453,8 +469,8 @@ impl Studio {
             }
         };
 
-        let audio_out = if settings.audio {
-            match self.open_audio_pipe() {
+        let audio_out = if settings.audio || settings.mic {
+            match self.open_audio_pipe(audio_source(&settings)) {
                 Ok(tx) => Some(tx),
                 Err(()) => return,
             }
@@ -602,6 +618,44 @@ impl Studio {
                         .text("Bitrate"),
                 );
                 ui.checkbox(&mut self.audio, "Mirror system sound");
+                ui.checkbox(&mut self.mic, "Microphone (mixed with system sound)");
+                if self.mic {
+                    let mut picked = self.mic_device.clone();
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("mic-device")
+                            .width(300.0)
+                            .selected_text(
+                                picked
+                                    .clone()
+                                    .unwrap_or_else(|| "Windows default microphone".into()),
+                            )
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(picked.is_none(), "Windows default microphone")
+                                    .clicked()
+                                {
+                                    picked = None;
+                                }
+                                for name in &self.mics {
+                                    let selected = picked.as_deref() == Some(name.as_str());
+                                    if ui.selectable_label(selected, name).clicked() {
+                                        picked = Some(name.clone());
+                                    }
+                                }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            self.mics = audio::input_names();
+                            if let Some(sel) = &self.mic_device {
+                                if !self.mics.contains(sel) {
+                                    self.mic_device = audio::preferred_input(&self.mics);
+                                }
+                            }
+                        }
+                    });
+                    if self.mic_device != picked {
+                        self.mic_device = picked;
+                    }
+                }
                 ui.checkbox(&mut self.hw_accel, "Hardware acceleration (DXGI + GPU)");
                 let pipe_label = if self.caps_rx.is_some() && self.hw_accel {
                     "Probing DXGI capture and GPU encoder...".to_string()
@@ -887,6 +941,14 @@ impl Studio {
                     ui.monospace(line);
                 }
             });
+    }
+}
+
+fn audio_source(settings: &Settings) -> audio::Source {
+    match (settings.audio, settings.mic) {
+        (true, true) => audio::Source::Both(settings.mic_device.clone()),
+        (false, true) => audio::Source::Mic(settings.mic_device.clone()),
+        _ => audio::Source::System,
     }
 }
 

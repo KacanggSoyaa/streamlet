@@ -1,10 +1,12 @@
-//! System-audio capture: WASAPI loopback of the default playback device,
-//! streamed as raw f32le/48k/stereo into ffmpeg's stdin.
+//! Audio capture: WASAPI loopback of the default playback device and/or the
+//! default microphone, mixed into one raw f32le/48k/stereo stream for ffmpeg.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::ChildStdin;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use wasapi::{
     initialize_mta, AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType,
@@ -16,15 +18,300 @@ pub const CHANNELS: usize = 2;
 /// ffmpeg input options matching what we write to its stdin.
 pub const FFMPEG_INPUT: [&str; 7] = ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"];
 
-/// Runs on its own thread: opens the loopback client, reports readiness through
-/// `ready`, waits for ffmpeg's stdin, then pumps audio until the write fails.
+/// One stereo f32 frame, in bytes.
+const FRAME_BYTES: usize = CHANNELS * 4;
+/// How far a source may run ahead (or behind) before it is trimmed: 500 ms.
+const MAX_BACKLOG_FRAMES: usize = RATE / 2;
+/// Short tick so a busy microphone is never held back by a silent speaker.
+/// shortcut: polling instead of waiting on both devices, revisit if idle CPU matters.
+const WAIT_MS: u32 = 20;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Source {
+    System,
+    /// Microphone by friendly name; `None` means the Windows default input.
+    Mic(Option<String>),
+    Both(Option<String>),
+}
+
+impl Source {
+    fn system(&self) -> bool {
+        matches!(self, Self::System | Self::Both(_))
+    }
+
+    fn mic(&self) -> bool {
+        matches!(self, Self::Mic(_) | Self::Both(_))
+    }
+
+    fn mic_name(&self) -> Option<&str> {
+        match self {
+            Self::Mic(name) | Self::Both(name) => name.as_deref(),
+            Self::System => None,
+        }
+    }
+}
+
+/// Friendly names of the devices Windows can capture from (microphones, line-in,
+/// virtual cables), for the device picker.
+pub fn input_names() -> Vec<String> {
+    if initialize_mta().is_err() {
+        return Vec::new();
+    }
+    let Ok(collection) = DeviceEnumerator::new()
+        .and_then(|e| e.get_device_collection(Direction::Capture))
+    else {
+        return Vec::new();
+    };
+    (&collection)
+        .into_iter()
+        .filter_map(|d| d.ok()?.get_friendlyname().ok())
+        .collect()
+}
+
+/// Pick the list entry to start on: a real microphone, not a virtual device.
+/// Virtual ones (a phone-as-webcam app, a virtual cable) often send nothing but
+/// digital silence, and Windows may well list one as the default input.
+pub fn preferred_input(names: &[String]) -> Option<String> {
+    const VIRTUAL: [&str; 5] = ["virtual", "ivcam", "cable", "voicemeeter", "vb-audio"];
+    names
+        .iter()
+        .find(|n| {
+            let n = n.to_lowercase();
+            !VIRTUAL.iter().any(|v| n.contains(v))
+        })
+        .cloned()
+}
+
+/// One WASAPI device opened for capture (the speaker via loopback, or a mic).
+struct Tap {
+    client: AudioClient,
+    capture: AudioCaptureClient,
+    event: wasapi::Handle,
+    name: String,
+    /// Mic taps only: detects a device that only ever sends digital silence.
+    watch: Option<MicWatch>,
+}
+
+/// A microphone that is muted, or a virtual device (e.g. a phone-as-webcam app)
+/// with nothing behind it, sends exact zeros forever. That looks identical to
+/// "the receiver can't hear me", so it is worth saying out loud.
+struct MicWatch {
+    silent_frames: u64,
+    warned: bool,
+}
+
+/// 5 s of unbroken digital silence before warning.
+const MIC_SILENT_FRAMES: u64 = 5 * RATE as u64;
+
+impl MicWatch {
+    fn new() -> Self {
+        Self {
+            silent_frames: 0,
+            warned: false,
+        }
+    }
+
+    /// Feeds one mixed block; true the first time the mic has been silent for
+    /// long enough. A real mic always has a noise floor, so zeros mean no signal.
+    fn observe(&mut self, peak: f32, frames: usize) -> bool {
+        if peak > 0.0 {
+            self.silent_frames = 0;
+            return false;
+        }
+        self.silent_frames += frames as u64;
+        if self.warned || self.silent_frames < MIC_SILENT_FRAMES {
+            return false;
+        }
+        self.warned = true;
+        true
+    }
+}
+
+impl Tap {
+    fn open(loopback: bool, mic_name: Option<&str>) -> Result<Self, String> {
+        initialize_mta().ok().map_err(|e| format!("COM: {e}"))?;
+        // A microphone is opened as a capture device; system sound is the
+        // playback device opened in capture mode, which is what loopback means.
+        let dir = if loopback { Direction::Render } else { Direction::Capture };
+        let label = if loopback { "default playback device" } else { "microphone" };
+        let (mut client, name) = match mic_name {
+            Some(wanted) => {
+                let device = DeviceEnumerator::new()
+                    .and_then(|e| e.get_device_collection(dir))
+                    .and_then(|c| c.get_device_with_name(wanted))
+                    .map_err(|e| format!("{wanted}: {e}"))?;
+                let client = device
+                    .get_iaudioclient()
+                    .map_err(|e| format!("{wanted}: {e}"))?;
+                (client, wanted.to_string())
+            }
+            None => {
+                let name = DeviceEnumerator::new()
+                    .and_then(|e| e.get_default_device(dir))
+                    .and_then(|d| d.get_friendlyname())
+                    .unwrap_or_else(|_| label.into());
+                let client =
+                    AudioClient::new_default_device_client(dir).map_err(|e| format!("{label}: {e}"))?;
+                (client, name)
+            }
+        };
+        let format = WaveFormat::new(32, 32, SampleType::Float, RATE, CHANNELS, None);
+        let (period, _min) = client.get_device_period().map_err(|e| e.to_string())?;
+        let mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: period,
+        };
+        client
+            .initialize_client(&format, Direction::Capture, mode, None)
+            .map_err(|e| format!("{label}: {e}"))?;
+        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+        let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
+        Ok(Self {
+            client,
+            capture,
+            event,
+            name,
+            watch: if loopback { None } else { Some(MicWatch::new()) },
+        })
+    }
+
+    /// Moves everything the device has produced so far into `queue`.
+    fn drain(&self, queue: &mut VecDeque<u8>) {
+        loop {
+            match self.capture.get_next_packet_size() {
+                Ok(Some(n)) if n > 0 => {
+                    if self.capture.read_from_device_to_deque(queue).is_err() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// The open devices plus their backlog. Output is paced by the wall clock, not
+/// by either device, so a quiet speaker cannot mute a talking microphone (and
+/// vice versa) and the audio keeps matching the video clock.
+pub struct Mixer {
+    taps: Vec<Tap>,
+    queues: Vec<VecDeque<u8>>,
+    last_write: Instant,
+    warning: Option<String>,
+}
+
+impl Mixer {
+    pub fn open(source: &Source) -> Result<Self, String> {
+        let mut taps = Vec::new();
+        if source.system() {
+            taps.push(Tap::open(true, None)?);
+        }
+        if source.mic() {
+            taps.push(Tap::open(false, source.mic_name())?);
+        }
+        Ok(Self {
+            queues: taps.iter().map(|_| VecDeque::new()).collect(),
+            taps,
+            last_write: Instant::now(),
+            warning: None,
+        })
+    }
+
+    /// Returns a one-time warning (e.g. a microphone that never sends audio) for
+    /// the caller to put in the log.
+    pub fn take_warning(&mut self) -> Option<String> {
+        self.warning.take()
+    }
+
+    pub fn start(&self) {
+        for tap in &self.taps {
+            let _ = tap.client.start_stream();
+        }
+    }
+
+    pub fn stop(&self) {
+        for tap in &self.taps {
+            let _ = tap.client.stop_stream();
+        }
+    }
+
+    pub fn names(&self) -> String {
+        self.taps
+            .iter()
+            .map(|t| t.name.clone())
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+
+    /// Waits briefly, then returns the next block of mixed f32le bytes. Empty
+    /// when less than one frame of wall-clock time has passed.
+    pub fn next(&mut self) -> Result<Vec<u8>, String> {
+        match self.taps[0].event.wait_for_event(WAIT_MS) {
+            Ok(()) | Err(WasapiError::EventTimeout) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        for (tap, queue) in self.taps.iter().zip(self.queues.iter_mut()) {
+            tap.drain(queue);
+        }
+        let frames = (self.last_write.elapsed().as_secs_f64() * RATE as f64) as usize;
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+        self.last_write = Instant::now();
+
+        let mut out = vec![0u8; frames * FRAME_BYTES];
+        for (tap, queue) in self.taps.iter_mut().zip(self.queues.iter_mut()) {
+            // A device whose clock runs fast piles up audio; drop the oldest so
+            // it cannot drift ahead of the other source and the video.
+            while queue.len() / FRAME_BYTES > frames + MAX_BACKLOG_FRAMES {
+                queue.drain(..FRAME_BYTES);
+            }
+            let peak = mix_into(&mut out, queue);
+            if let Some(watch) = tap.watch.as_mut() {
+                if watch.observe(peak, frames) {
+                    self.warning = Some(format!(
+                        "Microphone \"{}\" has been silent for 5 s - pick another device in Send, or check that it is not muted in Windows.",
+                        tap.name
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Adds one source's f32le samples into `out` (clamped), and consumes them.
+/// Missing samples count as silence, so a short source never mutes the block.
+/// Returns the loudest sample seen, for silence detection.
+fn mix_into(out: &mut [u8], queue: &mut VecDeque<u8>) -> f32 {
+    let samples = (out.len() / FRAME_BYTES) * CHANNELS;
+    let src = queue.make_contiguous();
+    let n = samples.min(src.len() / 4);
+    let mut peak = 0f32;
+    for i in 0..n {
+        let at = i * 4;
+        let a = f32::from_le_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
+        let b = f32::from_le_bytes([src[at], src[at + 1], src[at + 2], src[at + 3]]);
+        if b.is_finite() {
+            peak = peak.max(b.abs());
+            let sum = (a + b).clamp(-1.0, 1.0);
+            out[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+    queue.drain(..n * 4);
+    peak
+}
+
+/// Runs on its own thread: opens the devices, reports readiness through `ready`,
+/// waits for ffmpeg's stdin, then pumps mixed audio until the write fails.
 pub fn run(
     ready: Sender<Result<(), String>>,
     stdin_rx: Receiver<ChildStdin>,
     log: Arc<Mutex<Vec<String>>>,
+    source: Source,
 ) {
-    let (client, capture, event, device) = match init() {
-        Ok(v) => v,
+    let mut mixer = match Mixer::open(&source) {
+        Ok(m) => m,
         Err(e) => {
             let _ = ready.send(Err(e));
             return;
@@ -35,78 +322,69 @@ pub fn run(
         return;
     };
     // Start only now, so no audio is queued in the pipe before ffmpeg begins.
-    if client.start_stream().is_err() {
-        return;
+    mixer.start();
+    note(&log, format!("Audio: capturing \"{}\"", mixer.names()));
+    loop {
+        if let Some(w) = mixer.take_warning() {
+            note(&log, w);
+        }
+        let block = match mixer.next() {
+            Ok(b) => b,
+            Err(e) => {
+                note(&log, format!("Audio stopped: {e}"));
+                break;
+            }
+        };
+        // Ends when ffmpeg stops reading (broken pipe).
+        if !block.is_empty() && (stdin.write_all(&block).and_then(|_| stdin.flush())).is_err() {
+            break;
+        }
     }
-    note(&log, format!("System sound: capturing \"{device}\""));
-    // Ends when ffmpeg stops reading (broken pipe).
-    if let Err(e) = pump_stdin(&capture, &event, &mut stdin) {
-        note(&log, format!("System sound stopped: {e}"));
-    }
-    let _ = client.stop_stream();
+    mixer.stop();
 }
 
-/// Runs on its own thread: captures loopback audio and emits raw 48 kHz stereo
-/// `i16le` PCM chunks into `on_pcm` until `on_pcm` returns `false`.
+/// Runs on its own thread: mixes audio and emits raw 48 kHz stereo `i16le` PCM
+/// chunks into `on_pcm` until `on_pcm` returns `false` (empty = keepalive).
 pub fn run_pcm<F>(
     ready: Sender<Result<(), String>>,
     log: Arc<Mutex<Vec<String>>>,
+    source: Source,
     mut on_pcm: F,
 ) where
     F: FnMut(Vec<u8>) -> bool,
 {
-    let (client, capture, event, device) = match init() {
-        Ok(v) => v,
+    let mut mixer = match Mixer::open(&source) {
+        Ok(m) => m,
         Err(e) => {
             let _ = ready.send(Err(e));
             return;
         }
     };
     let _ = ready.send(Ok(()));
-    if client.start_stream().is_err() {
-        return;
-    }
-    note(&log, format!("System sound (low-latency PCM): capturing \"{device}\""));
-    let mut queue = std::collections::VecDeque::new();
+    mixer.start();
+    note(&log, format!("Audio (low-latency PCM): capturing \"{}\"", mixer.names()));
     loop {
-        match event.wait_for_event(200) {
-            Ok(()) => {}
-            Err(WasapiError::EventTimeout) => {
-                // Keep alive check when silent by sending an empty check or continuing.
+        if let Some(w) = mixer.take_warning() {
+            note(&log, w);
+        }
+        match mixer.next() {
+            Ok(b) if b.is_empty() => {
                 if !on_pcm(Vec::new()) {
                     break;
                 }
-                continue;
+            }
+            Ok(b) => {
+                if !on_pcm(f32le_to_i16le(&b)) {
+                    break;
+                }
             }
             Err(e) => {
-                note(&log, format!("System sound stopped: {e}"));
+                note(&log, format!("Audio stopped: {e}"));
                 break;
             }
         }
-        loop {
-            match capture.get_next_packet_size() {
-                Ok(Some(n)) if n > 0 => {
-                    if capture.read_from_device_to_deque(&mut queue).is_err() {
-                        let _ = client.stop_stream();
-                        return;
-                    }
-                    let f32_bytes = queue.make_contiguous();
-                    let pcm_i16 = f32le_to_i16le(f32_bytes);
-                    queue.clear();
-                    if !pcm_i16.is_empty() && !on_pcm(pcm_i16) {
-                        let _ = client.stop_stream();
-                        return;
-                    }
-                }
-                Ok(_) => break,
-                Err(_) => {
-                    let _ = client.stop_stream();
-                    return;
-                }
-            }
-        }
     }
-    let _ = client.stop_stream();
+    mixer.stop();
 }
 
 pub fn f32le_to_i16le(f32_bytes: &[u8]) -> Vec<u8> {
@@ -128,115 +406,61 @@ fn note(log: &Mutex<Vec<String>>, msg: String) {
     }
 }
 
-fn init() -> Result<(AudioClient, AudioCaptureClient, wasapi::Handle, String), String> {
-    initialize_mta()
-        .ok()
-        .map_err(|e| format!("COM: {e}"))?;
-    let device = DeviceEnumerator::new()
-        .and_then(|e| e.get_default_device(Direction::Render))
-        .and_then(|d| d.get_friendlyname())
-        .unwrap_or_else(|_| "default playback device".into());
-    let mut client = AudioClient::new_default_device_client(Direction::Render)
-        .map_err(|e| format!("default playback device: {e}"))?;
-    let format = WaveFormat::new(32, 32, SampleType::Float, RATE, CHANNELS, None);
-    let (period, _min) = client.get_device_period().map_err(|e| e.to_string())?;
-    let mode = StreamMode::EventsShared {
-        autoconvert: true,
-        buffer_duration_hns: period,
-    };
-    client
-        .initialize_client(&format, Direction::Capture, mode, None)
-        .map_err(|e| format!("loopback: {e}"))?;
-    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-    let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
-    Ok((client, capture, event, device))
-}
-
-fn pump_stdin(
-    capture: &AudioCaptureClient,
-    event: &wasapi::Handle,
-    stdin: &mut ChildStdin,
-) -> std::io::Result<()> {
-    use std::time::Instant;
-    let mut queue = std::collections::VecDeque::new();
-    // One second of digital silence, written in slices of the exact length needed.
-    let silence = vec![0u8; RATE * CHANNELS * 4];
-    let frame_bytes = CHANNELS * 4;
-    let mut last_write = Instant::now();
-    loop {
-        // A timeout just means "no audio yet" (nothing playing / a quiet gap);
-        // treating it as fatal would kill capture for the rest of the session.
-        match event.wait_for_event(200) {
-            Ok(()) => {}
-            Err(WasapiError::EventTimeout) => {
-                // Pad exactly the silence that passed, so audio timestamps keep
-                // matching the video instead of drifting on every quiet gap.
-                let mut frames = (last_write.elapsed().as_secs_f64() * RATE as f64) as usize;
-                while frames > 0 {
-                    let n = frames.min(RATE);
-                    stdin.write_all(&silence[..n * frame_bytes])?;
-                    frames -= n;
-                }
-                stdin.flush()?;
-                last_write = Instant::now();
-                continue;
-            }
-            Err(e) => return Err(std::io::Error::other(e.to_string())),
-        }
-        loop {
-            match capture.get_next_packet_size() {
-                Ok(Some(n)) if n > 0 => {
-                    if capture.read_from_device_to_deque(&mut queue).is_err() {
-                        return Ok(());
-                    }
-                    let (a, b) = queue.as_slices();
-                    stdin.write_all(a)?;
-                    stdin.write_all(b)?;
-                    stdin.flush()?;
-                    queue.clear();
-                    last_write = Instant::now();
-                }
-                Ok(_) => break,
-                Err(_) => return Ok(()),
-            }
-        }
-    }
-}
-
-/// Opens the loopback device and captures for `limit`. Returns raw f32le bytes.
+/// Opens the system-sound device and captures for `limit`. Returns raw f32le bytes.
 #[cfg(test)]
 pub fn capture_for(limit: std::time::Duration) -> Result<Vec<u8>, String> {
-    let (client, capture, event, _device) = init()?;
-    client.start_stream().map_err(|e| e.to_string())?;
+    let mut mixer = Mixer::open(&Source::System)?;
+    mixer.start();
     let mut out = Vec::new();
-    let mut queue = std::collections::VecDeque::new();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while started.elapsed() < limit {
-        match event.wait_for_event(500) {
-            Ok(()) => {}
-            Err(WasapiError::EventTimeout) => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-        loop {
-            match capture.get_next_packet_size() {
-                Ok(Some(n)) if n > 0 => {
-                    capture
-                        .read_from_device_to_deque(&mut queue)
-                        .map_err(|e| e.to_string())?;
-                    out.extend(queue.drain(..));
-                }
-                Ok(_) => break,
-                Err(e) => return Err(e.to_string()),
-            }
-        }
+        out.extend(mixer.next()?);
     }
-    let _ = client.stop_stream();
+    mixer.stop();
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frames(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn as_f32(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// Both sources add, a short source pads with silence (so it cannot mute the
+    /// other), and the sum clips instead of wrapping around.
+    #[test]
+    fn mixes_and_clamps_two_sources() {
+        // Frames 0-1 carry system sound; the mic only covers frame 0.
+        let mut out = frames(&[0.5, 0.5, 0.5, 0.5, 0.1, 0.1, 0.1, 0.1]);
+        let mut mic = VecDeque::from(frames(&[0.25, -0.5, 0.9, 0.9]));
+        assert_eq!(mix_into(&mut out, &mut mic), 0.9);
+
+        let v = as_f32(&out);
+        assert_eq!(v[0], 0.75);
+        assert_eq!(v[1], 0.0);
+        assert_eq!(v[2], 1.0); // 0.5 + 0.9 clipped
+        assert_eq!(v[3], 1.0);
+        // Mic ran out: the rest stays system-only instead of going silent.
+        assert_eq!(&v[4..], &[0.1, 0.1, 0.1, 0.1]);
+        assert!(mic.is_empty(), "source samples are consumed");
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_poison_the_mix() {
+        let mut out = frames(&[0.5, 0.5]);
+        let mut mic = VecDeque::from(frames(&[f32::NAN, f32::INFINITY]));
+        mix_into(&mut out, &mut mic);
+        assert_eq!(as_f32(&out), vec![0.5, 0.5]);
+    }
 
     /// Captures 2s of system audio to %TEMP%\loopback.raw. Also guards the bug where a
     /// quiet second (wait timeout) permanently killed the capture thread.
@@ -258,9 +482,69 @@ mod tests {
         assert!(elapsed.as_secs() >= 2, "capture aborted after {elapsed:?}");
     }
 
+    /// Opens the default microphone and mixes for 2 s. Needs a mic; skips (passes)
+    /// when there is none.
     #[test]
-    fn converts_f32le_to_i16le() {
-        let mut raw = Vec::new();
+    #[ignore = "needs a microphone; run with: cargo test microphone_streams -- --ignored --nocapture"]
+    fn microphone_streams_audio() {
+        let names = input_names();
+        println!("capture devices: {names:?}");
+        let mut mixer = match Mixer::open(&Source::Mic(names.first().cloned())) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("skipped, no microphone: {e}");
+                return;
+            }
+        };
+        mixer.start();
+        let started = std::time::Instant::now();
+        let mut written = 0;
+        while started.elapsed() < std::time::Duration::from_secs(2) {
+            written += mixer.next().map(|b| b.len()).unwrap_or(0);
+        }
+        mixer.stop();
+        println!("microphone \"{}\": {written} bytes", mixer.names());
+        assert!(written > 0, "mic path produced no audio");
+    }
+
+    #[test]
+    fn picks_a_real_mic_over_a_virtual_one() {
+        let list = vec![
+            "Microphone (e2eSoft iVCam)".to_string(),
+            "Microphone (Realtek(R) Audio)".to_string(),
+        ];
+        assert_eq!(
+            preferred_input(&list).as_deref(),
+            Some("Microphone (Realtek(R) Audio)")
+        );
+        assert_eq!(preferred_input(&["Mic (USB)".into()]).as_deref(), Some("Mic (USB)"));
+        assert_eq!(preferred_input(&[]), None);
+    }
+
+    /// A mic that only ever sends zeros (muted, or a virtual device) is called
+    /// out once; any real sample resets the clock, and it never repeats.
+    #[test]
+    fn silent_microphone_warns_once() {
+        let mut watch = MicWatch::new();
+        let block = RATE / 50; // 20 ms
+        for _ in 0..249 {
+            assert!(!watch.observe(0.0, block));
+        }
+        assert!(watch.observe(0.0, block), "5 s of zeros should warn");
+        assert!(!watch.observe(0.0, block), "warns only once");
+
+        let mut watch = MicWatch::new();
+        for _ in 0..250 {
+            watch.observe(0.0, block);
+        }
+        assert!(!watch.observe(0.0001, block), "a real sample is not silence");
+        for _ in 0..249 {
+            assert!(!watch.observe(0.0, block), "the clock restarted");
+        }
+    }
+
+    #[test]
+    fn converts_f32le_to_i16le() {        let mut raw = Vec::new();
         raw.extend_from_slice(&0.5f32.to_le_bytes());
         raw.extend_from_slice(&(-1.5f32).to_le_bytes());
         raw.extend_from_slice(&f32::NAN.to_le_bytes());

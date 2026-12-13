@@ -93,6 +93,10 @@ pub struct Settings {
     pub port: u16,
     pub host: String,
     pub audio: bool,
+    /// Mix the microphone into the audio track (works with or without `audio`).
+    pub mic: bool,
+    /// Microphone friendly name; `None` = the Windows default input.
+    pub mic_device: Option<String>,
     pub capture: CaptureBackend,
     pub encoder: VideoEncoder,
 }
@@ -342,7 +346,7 @@ fn push_common_send_args(
 pub fn build_send_args(s: &Settings) -> Vec<String> {
     let fps = s.fps.max(1);
     let mut a = Vec::new();
-    push_common_send_args(s, s.audio, fps, Some("expr:gte(t,n_forced*1)"), &mut a);
+    push_common_send_args(s, s.audio || s.mic, fps, Some("expr:gte(t,n_forced*1)"), &mut a);
 
     // mux + transport (MPEG-TS over TCP listen; receiver connects)
     a.extend(
@@ -374,7 +378,7 @@ pub fn build_low_latency_send_args(s: &Settings) -> Vec<String> {
     let mut a = Vec::new();
     push_common_send_args(
         s,
-        s.audio,
+        s.audio || s.mic,
         (fps / 2).max(1),
         Some("expr:gte(t,n_forced*0.5)"),
         &mut a,
@@ -406,7 +410,7 @@ pub fn build_low_latency_send_args(s: &Settings) -> Vec<String> {
 pub fn build_usb_send_args(s: &Settings) -> Vec<String> {
     let gop = (s.fps.max(1) / 3).max(1);
     let mut a = Vec::new();
-    push_common_send_args(s, s.audio, gop, Some("expr:gte(t,n_forced*0.333)"), &mut a);
+    push_common_send_args(&s, s.audio || s.mic, gop, Some("expr:gte(t,n_forced*0.333)"), &mut a);
     a.extend(
         [
             "-f",
@@ -613,6 +617,8 @@ mod tests {
             port: 5000,
             host: String::new(),
             audio: true,
+            mic: false,
+            mic_device: None,
             capture: CaptureBackend::Gdigrab,
             encoder: VideoEncoder::Libx264,
         }
@@ -694,6 +700,28 @@ mod tests {
             .any(|w| w[0] == "-bsf:v" && w[1] == "h264_metadata=aud=insert"));
         assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "h264"));
         assert_eq!(a.last().unwrap(), "pipe:1");
+    }
+
+    #[test]
+    fn mic_only_still_carries_an_audio_track() {
+        let mut s = settings();
+        s.audio = false;
+        s.mic = true;
+        let a = build_send_args(&s);
+        assert!(a.contains(&"pipe:0".to_string()));
+        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "f32le"));
+        assert!(a.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
+        assert!(!a.contains(&"-an".to_string()));
+    }
+
+    #[test]
+    fn no_audio_and_no_mic_disables_the_track() {
+        let mut s = settings();
+        s.audio = false;
+        s.mic = false;
+        let a = build_usb_send_args(&s);
+        assert!(a.contains(&"-an".to_string()));
+        assert!(!a.contains(&"pipe:0".to_string()));
     }
 
     #[test]
@@ -783,7 +811,7 @@ mod tests {
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new()))));
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System));
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("audio thread report")
@@ -930,7 +958,7 @@ mod tests {
             .expect("spawn sender");
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new()))));
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System));
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("audio thread report")
@@ -1033,7 +1061,7 @@ mod tests {
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new()))));
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System));
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("audio thread report")
