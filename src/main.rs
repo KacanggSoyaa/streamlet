@@ -19,9 +19,9 @@ use live_relay::LiveRelayServer;
 use net::LocalAddr;
 use relay::RelayServer;
 use stream::{
-    build_receive_args, build_send_args, build_usb_live_args, build_usb_send_args,
-    probe_capabilities, Capabilities, CaptureBackend, Mode, Settings, Source, Streamer, Transport,
-    VideoEncoder, MAX_LOG_LINES,
+    build_low_latency_receive_args, build_low_latency_send_args, build_receive_args,
+    build_send_args, build_usb_live_args, build_usb_send_args, probe_capabilities, Capabilities,
+    CaptureBackend, Mode, Settings, Source, Streamer, Transport, VideoEncoder, MAX_LOG_LINES,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +75,7 @@ struct Studio {
     adb: Option<PathBuf>,
     mode: Mode,
     transport: Transport,
+    low_latency: bool,
     source: Source,
     titles: Vec<String>,
     picked: Option<String>,
@@ -120,6 +121,7 @@ impl Studio {
             adb: adb::find_adb(),
             mode: Mode::Send,
             transport: Transport::Network,
+            low_latency: false,
             source: Source::Desktop,
             titles: windows_list::window_titles(),
             picked: None,
@@ -255,7 +257,7 @@ impl Studio {
 
         match settings.mode {
             Mode::Receive => {
-                if settings.host.is_empty() {
+                if !self.low_latency && settings.host.is_empty() {
                     self.error = Some("Enter the sender's IP address.".into());
                     return;
                 }
@@ -265,7 +267,11 @@ impl Studio {
                     );
                     return;
                 };
-                let args = build_receive_args(&settings.host, settings.port);
+                let args = if self.low_latency {
+                    build_low_latency_receive_args(settings.port)
+                } else {
+                    build_receive_args(&settings.host, settings.port)
+                };
                 self.push_log(format!("> {} {}", ffplay.display(), args.join(" ")));
                 match Streamer::spawn(&ffplay, &args, self.log.clone()) {
                     Ok(s) => {
@@ -289,8 +295,18 @@ impl Studio {
 
                 if self.transport == Transport::UsbCable {
                     self.start_usb_send(ffmpeg, settings);
+                } else if self.low_latency {
+                    if settings.host.is_empty() {
+                        self.error = Some(
+                            "Low latency (UDP) sends straight to the receiver — enter its IP.".into(),
+                        );
+                        return;
+                    }
+                    let args = build_low_latency_send_args(&settings);
+                    self.start_network_send(ffmpeg, settings, args);
                 } else {
-                    self.start_network_send(ffmpeg, settings);
+                    let args = build_send_args(&settings);
+                    self.start_network_send(ffmpeg, settings, args);
                 }
             }
         }
@@ -314,7 +330,7 @@ impl Studio {
         }
     }
 
-    fn start_network_send(&mut self, ffmpeg: PathBuf, settings: Settings) {
+    fn start_network_send(&mut self, ffmpeg: PathBuf, settings: Settings, args: Vec<String>) {
         let audio_out = if settings.audio {
             match self.open_audio_pipe() {
                 Ok(tx) => Some(tx),
@@ -324,7 +340,6 @@ impl Studio {
             None
         };
 
-        let args = build_send_args(&settings);
         self.push_log(format!("> {} {}", ffmpeg.display(), args.join(" ")));
         let spawned = if audio_out.is_some() {
             Streamer::spawn_with_stdin(&ffmpeg, &args, self.log.clone())
@@ -628,32 +643,53 @@ impl Studio {
                 match self.transport {
                     Transport::Network => {
                         ui.horizontal(|ui| {
-                            let primary = self
-                                .local_addrs
-                                .first()
-                                .map(|a| a.ip.as_str())
-                                .unwrap_or("your-lan-ip");
+                            ui.radio_value(&mut self.low_latency, false, "Reliable (TCP)");
+                            ui.radio_value(&mut self.low_latency, true, "Low latency (UDP)");
+                        });
+                        if self.low_latency {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.host)
+                                    .hint_text("Receiver IP (press Connect there first)")
+                                    .desired_width(f32::INFINITY),
+                            );
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "On the other PC choose Receive and enter: {primary}"
-                                ))
+                                egui::RichText::new(
+                                    "UDP drops a lost frame instead of queueing it, so the lag stays fixed at ~0.1 s. Weak Wi-Fi means an occasional brief glitch.",
+                                )
+                                .small()
                                 .weak(),
                             );
-                            if ui.small_button("Copy").clicked() {
-                                ui.ctx().copy_text(primary.to_string());
+                        } else {
+                            ui.horizontal(|ui| {
+                                let primary = self
+                                    .local_addrs
+                                    .first()
+                                    .map(|a| a.ip.as_str())
+                                    .unwrap_or("your-lan-ip");
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "On the other PC choose Receive and enter: {primary}"
+                                    ))
+                                    .weak(),
+                                );
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(primary.to_string());
+                                }
+                                if ui.small_button("Refresh IPs").clicked() {
+                                    self.refresh_ips();
+                                }
+                            });
+                            if self.local_addrs.len() > 1 {
+                                let list = self
+                                    .local_addrs
+                                    .iter()
+                                    .map(LocalAddr::display_label)
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                ui.label(
+                                    egui::RichText::new(format!("All IPs: {list}")).small().weak(),
+                                );
                             }
-                            if ui.small_button("Refresh IPs").clicked() {
-                                self.refresh_ips();
-                            }
-                        });
-                        if self.local_addrs.len() > 1 {
-                            let list = self
-                                .local_addrs
-                                .iter()
-                                .map(LocalAddr::display_label)
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            ui.label(egui::RichText::new(format!("All IPs: {list}")).small().weak());
                         }
                     }
                     Transport::UsbCable => {
@@ -768,11 +804,24 @@ impl Studio {
             } else {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Connection (LAN / Cable)").strong());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.host)
-                        .hint_text("Sender IP (e.g. 192.168.1.5)")
-                        .desired_width(f32::INFINITY),
-                );
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.low_latency, false, "Reliable (TCP)");
+                    ui.radio_value(&mut self.low_latency, true, "Low latency (UDP)");
+                });
+                if self.low_latency {
+                    ui.label(
+                        egui::RichText::new(
+                            "UDP: press Connect first, then start sending to this PC's IP. No IP needed here.",
+                        )
+                        .weak(),
+                    );
+                } else {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.host)
+                            .hint_text("Sender IP (e.g. 192.168.1.5)")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
             }
             ui.add(egui::Slider::new(&mut self.port, 1..=65535).text("Port"));
         });
@@ -882,6 +931,7 @@ impl eframe::App for Studio {
                 match self.started {
                     Some(start) => {
                         let label = match (self.mode, self.transport) {
+                            (Mode::Send, Transport::Network) if self.low_latency => "MIRRORING (UDP)",
                             (Mode::Send, Transport::Network) => "MIRRORING (waiting for receiver)",
                             (Mode::Send, Transport::UsbCable) => "MIRRORING (USB / HTTP)",
                             (Mode::Receive, _) => "CONNECTED",

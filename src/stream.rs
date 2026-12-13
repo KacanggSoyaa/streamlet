@@ -183,6 +183,19 @@ pub fn connect_addr(host: &str, port: u16) -> String {
     format!("tcp://{host}:{port}?tcp_nodelay=1")
 }
 
+/// UDP has no retransmits and no send queue: a lost packet costs one glitch,
+/// where TCP turns the same loss into a delay that keeps growing. `pkt_size`
+/// keeps datagrams under the Wi-Fi MTU so they are never fragmented.
+pub fn udp_send_addr(host: &str, port: u16) -> String {
+    let host = host.trim();
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    format!("udp://{host}:{port}?pkt_size=1316")
+}
+
+pub fn udp_recv_addr(port: u16) -> String {
+    format!("udp://0.0.0.0:{port}?pkt_size=1316&overrun_nonfatal=1&fifo_size=1000000")
+}
+
 fn push_common_send_args(
     s: &Settings,
     include_audio: bool,
@@ -241,6 +254,10 @@ fn push_common_send_args(
                 "main",
                 "-bf",
                 "0",
+                // mpegts only carries SPS/PPS once; repeating them per keyframe
+                // lets a receiver that joins mid-stream (UDP) decode right away.
+                "-x264-params",
+                "repeat_headers=1",
             ] {
                 a.push(v.into());
             }
@@ -338,6 +355,8 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
             "0",
             "-mpegts_flags",
             "resend_headers",
+            "-flush_packets",
+            "1",
             "-f",
             "mpegts",
         ]
@@ -345,6 +364,40 @@ pub fn build_send_args(s: &Settings) -> Vec<String> {
         .map(String::from),
     );
     a.push(listen_addr(s.port));
+    a
+}
+
+/// Low-latency network path: MPEG-TS over UDP straight to the receiver, with a
+/// 0.5 s keyframe interval so a dropped packet stops smearing quickly.
+pub fn build_low_latency_send_args(s: &Settings) -> Vec<String> {
+    let fps = s.fps.max(1);
+    let mut a = Vec::new();
+    push_common_send_args(
+        s,
+        s.audio,
+        (fps / 2).max(1),
+        Some("expr:gte(t,n_forced*0.5)"),
+        &mut a,
+    );
+    a.extend(
+        [
+            "-muxdelay",
+            "0",
+            "-muxpreload",
+            "0",
+            "-max_interleave_delta",
+            "0",
+            "-mpegts_flags",
+            "resend_headers",
+            "-flush_packets",
+            "1",
+            "-f",
+            "mpegts",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    a.push(udp_send_addr(&s.host, s.port));
     a
 }
 
@@ -400,13 +453,37 @@ pub fn build_receive_args(host: &str, port: u16) -> Vec<String> {
         "low_delay",
         "-framedrop",
         "-analyzeduration",
-        "500000",
+        "100000",
         "-probesize",
-        "500000",
+        "100000",
         "-f",
         "mpegts",
         "-i",
         &connect_addr(host, port),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Receiver for the UDP path: binds the port and waits for the sender, so no
+/// IP is needed on this side. The short probe/analyze window is the difference
+/// between "shows up in a second" and "shows up in half a second".
+pub fn build_low_latency_receive_args(port: u16) -> Vec<String> {
+    [
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-framedrop",
+        "-analyzeduration",
+        "50000",
+        "-probesize",
+        "32768",
+        "-f",
+        "mpegts",
+        "-i",
+        &udp_recv_addr(port),
     ]
     .into_iter()
     .map(String::from)
@@ -550,6 +627,9 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "-maxrate" && w[1] == "4000k"));
         assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "30"));
         assert!(a.windows(2).any(|w| w[0] == "-bf" && w[1] == "0"));
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "-x264-params" && w[1] == "repeat_headers=1"));
         assert!(a.windows(2).any(|w| w[0] == "-threads" && w[1] == thread_cap().to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "f32le"));
         assert!(a.contains(&"pipe:0".to_string()));
@@ -622,6 +702,33 @@ mod tests {
         assert!(a.contains(&"tcp://192.168.1.5:5000?tcp_nodelay=1".to_string()));
         assert!(a.contains(&"-fflags".to_string()));
         assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
+    }
+
+    #[test]
+    fn low_latency_send_args_use_udp_and_short_gop() {
+        let mut s = settings();
+        s.host = "192.168.1.9".into();
+        let a = build_low_latency_send_args(&s);
+        assert_eq!(a.last().unwrap(), "udp://192.168.1.9:5000?pkt_size=1316");
+        assert!(a.windows(2).any(|w| w[0] == "-g" && w[1] == "15"));
+        assert!(a.windows(2).any(|w| w[0] == "-flush_packets" && w[1] == "1"));
+        assert!(a.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
+        assert!(!a.iter().any(|v| v.starts_with("tcp://")));
+    }
+
+    #[test]
+    fn low_latency_receive_args_bind_udp() {
+        let a = build_low_latency_receive_args(5000);
+        assert!(a
+            .contains(&"udp://0.0.0.0:5000?pkt_size=1316&overrun_nonfatal=1&fifo_size=1000000".to_string()));
+        assert!(a.windows(2).any(|w| w[0] == "-analyzeduration" && w[1] == "50000"));
+        assert!(a.windows(2).any(|w| w[0] == "-probesize" && w[1] == "32768"));
+    }
+
+    #[test]
+    fn udp_addr_defaults() {
+        assert_eq!(udp_send_addr("", 5000), "udp://127.0.0.1:5000?pkt_size=1316");
+        assert_eq!(udp_send_addr(" 10.0.0.2 ", 6000), "udp://10.0.0.2:6000?pkt_size=1316");
     }
 
     #[test]

@@ -8,6 +8,7 @@ Mirror your Windows screen (and system sound) to another Windows PC or an Androi
 2. **PC to PC (Wi-Fi / Ethernet / USB Tethering):**
    - On the PC you want to share: choose **Send**, pick screen/window, choose **Wi-Fi / LAN / Cable PC**, set a port (default 5000), press **Start Mirroring**. Allow the Windows Firewall prompt on private networks.
    - On the PC you want to watch: choose **Receive**, enter the sender IP shown on the sender, same port, press **Connect**.
+   - Fastest picture: pick **Low latency (UDP)** on both PCs instead. Press **Connect** on the receiver first, then enter the receiver's IP on the sender. UDP never queues, so the lag stays fixed; a lost packet costs one brief glitch instead of a delay that keeps growing.
 3. **PC to Android phone/tablet (USB Cable):**
    - **Option A — USB Debugging (`adb reverse`, no Wi-Fi/tethering needed):** Install Android Platform Tools (`adb.exe` next to `streamlet.exe`, on `PATH`, or in `%LOCALAPPDATA%\Android\Sdk\platform-tools`), enable USB Debugging on your phone/tablet, choose **USB Cable (Android)**, select your device, and press **Start Mirroring**. Streamlet sets up `adb reverse` and can auto-open `http://127.0.0.1:5000` in your phone's browser (or open `http://127.0.0.1:5000/stream.mp4` in VLC/mpv).
    - **Option B — USB Tethering (no `adb` needed):** Turn on **USB tethering** in Android settings, choose **USB Cable (Android)**, press **Start Mirroring**, and open the displayed `http://<pc-ip>:5000` URL in your phone's browser (or `.../stream.mp4` in VLC/mpv).
@@ -17,6 +18,7 @@ Mirror your Windows screen (and system sound) to another Windows PC or an Androi
 - Capture: whole desktop or one window (`gdigrab`) + optional system sound (built-in WASAPI loopback, no extra driver)
 - 30/60 fps, native/1080p/720p/480p (never upscales), 500–12000 kbps
 - PC-to-PC: H.264 veryfast + zerolatency + AAC → MPEG-TS over TCP (LAN / Ethernet / USB tethering)
+- PC-to-PC low latency: same encode → MPEG-TS over UDP with a 0.5 s keyframe interval and repeated SPS/PPS, so the receiver shows the picture immediately and its lag does not grow when Wi-Fi drops packets
 - PC-to-Android USB: H.264 main + zerolatency + AAC → fragmented MP4 over embedded HTTP/MSE viewer (`adb reverse` or USB tethering)
 - Live log of ffmpeg/ffplay output; Stop/close kills the process and cleans up `adb reverse` tunnels
 
@@ -29,3 +31,4 @@ RTMP/streaming, webcam, microphone, scenes, overlays, chat, recording, saved set
 - Windows only. Both PCs must be on the same network.
 - Window capture needs the window visible (not minimized) and can stutter while it is being dragged.
 - System sound is captured natively from the default playback device; if it fails, check that a playback device is active and that the app is allowed to use it (Windows sound settings).
+- True zero lag over Wi-Fi is not possible: capture, encode, transmit, decode and display cost roughly 50–100 ms together. Low latency (UDP) keeps the total near that floor; Reliable (TCP) can drift to seconds on a congested link because TCP retransmits and queues instead of dropping.
