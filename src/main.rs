@@ -33,19 +33,186 @@ enum UsbMode {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([500.0, 740.0])
-            .with_min_inner_size([440.0, 580.0]),
+            .with_inner_size([580.0, 960.0])
+            .with_min_inner_size([500.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Streamlet",
         options,
-        Box::new(|_| Ok(Box::new(Studio::new()))),
+        Box::new(|cc| {
+            install_theme(&cc.egui_ctx);
+            Ok(Box::new(Studio::new()))
+        }),
     )
 }
 
 const FPS: [u32; 2] = [30, 60];
 const HEIGHTS: [u32; 4] = [0, 1080, 720, 480];
+
+// Palette: near-black backdrop, raised cards, one green accent.
+const BG: egui::Color32 = egui::Color32::from_rgb(14, 16, 20);
+const CARD_BG: egui::Color32 = egui::Color32::from_rgb(23, 26, 33);
+const WELL_BG: egui::Color32 = egui::Color32::from_rgb(11, 13, 17);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(40, 45, 54);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(231, 235, 242);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(148, 156, 169);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(64, 205, 137);
+const ACCENT_INK: egui::Color32 = egui::Color32::from_rgb(10, 26, 18);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(235, 96, 106);
+const WARN: egui::Color32 = egui::Color32::from_rgb(235, 176, 80);
+
+fn install_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        let visuals = &mut style.visuals;
+        visuals.panel_fill = BG;
+        visuals.window_fill = BG;
+        visuals.extreme_bg_color = WELL_BG;
+        visuals.faint_bg_color = egui::Color32::from_rgb(27, 30, 37);
+        visuals.override_text_color = Some(TEXT);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(38, 92, 66);
+        visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+        visuals.hyperlink_color = ACCENT;
+
+        let radius = egui::CornerRadius::same(6);
+        for widgets in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+            &mut visuals.widgets.noninteractive,
+        ] {
+            widgets.corner_radius = radius;
+        }
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(34, 38, 46);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 54, 64));
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(44, 50, 60);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(74, 84, 98));
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(54, 62, 74);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+
+        style.spacing.item_spacing = egui::vec2(9.0, 6.0);
+        style.spacing.button_padding = egui::vec2(11.0, 6.0);
+        style.spacing.slider_width = 180.0;
+        style.spacing.combo_width = 130.0;
+        style.spacing.scroll.bar_width = 7.0;
+
+        use egui::{FontFamily, FontId, TextStyle};
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
+    });
+}
+
+/// A raised, rounded section with a small all-caps title.
+fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(CARD_BG)
+        .stroke(egui::Stroke::new(1.0, BORDER))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(13, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(title.to_uppercase())
+                    .size(10.5)
+                    .strong()
+                    .color(MUTED),
+            );
+            ui.add_space(5.0);
+            add(ui)
+        })
+        .inner
+}
+
+fn engine_badge(ui: &mut egui::Ui, name: &str, path: Option<&PathBuf>) {
+    match path {
+        Some(p) => {
+            ui.label(
+                egui::RichText::new(format!("● {name} ready"))
+                    .size(11.0)
+                    .color(ACCENT),
+            )
+            .on_hover_text(p.display().to_string());
+        }
+        None => {
+            ui.label(
+                egui::RichText::new(format!("● {name} missing"))
+                    .size(11.0)
+                    .color(DANGER),
+            );
+        }
+    }
+}
+
+fn accent_button(text: &str, min_width: f32) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_owned())
+            .strong()
+            .size(14.5)
+            .color(ACCENT_INK),
+    )
+    .fill(ACCENT)
+    .corner_radius(8)
+    .min_size(egui::vec2(min_width, 38.0))
+}
+
+fn danger_button(text: &str, min_width: f32) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_owned())
+            .strong()
+            .color(egui::Color32::from_rgb(255, 240, 240)),
+    )
+    .fill(egui::Color32::from_rgb(145, 40, 50))
+    .corner_radius(8)
+    .min_size(egui::vec2(min_width, 38.0))
+}
+
+fn error_banner(ui: &mut egui::Ui, message: &str) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(48, 22, 27))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(112, 46, 54)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("!").strong().color(DANGER));
+                ui.label(
+                    egui::RichText::new(message)
+                        .size(13.0)
+                        .color(egui::Color32::from_rgb(255, 176, 182)),
+                );
+            });
+        });
+}
+
+/// Painted by hand so the pill is exactly as tall as its text, regardless of
+/// the height of the row it sits in.
+fn status_pill(ui: &mut egui::Ui, label: &str, fg: egui::Color32, bg: egui::Color32) {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(11.5),
+        fg,
+    );
+    let padding = egui::vec2(11.0, 5.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + padding * 2.0, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(20), bg);
+    ui.painter().galley(rect.min + padding, galley, fg);
+}
 
 fn find_program(name: &str) -> Option<PathBuf> {
     let exe = format!("{name}.exe");
@@ -533,415 +700,463 @@ impl Studio {
     fn controls(&mut self, ui: &mut egui::Ui) {
         let live = self.streamer.is_some();
 
-        match &self.ffmpeg {
-            Some(p) => {
-                ui.label(egui::RichText::new(format!("ffmpeg: {}", p.display())).weak());
+        ui.horizontal_wrapped(|ui| {
+            engine_badge(ui, "ffmpeg", self.ffmpeg.as_ref());
+            if self.mode == Mode::Receive {
+                engine_badge(ui, "ffplay", self.ffplay.as_ref());
             }
-            None => {
-                ui.label(
-                    egui::RichText::new(
-                        "ffmpeg not found — put ffmpeg.exe next to this app, or add it to PATH",
-                    )
-                    .color(egui::Color32::from_rgb(230, 80, 60)),
-                );
-            }
-        }
-        if self.mode == Mode::Receive {
-            match &self.ffplay {
-                Some(p) => {
-                    ui.label(egui::RichText::new(format!("ffplay: {}", p.display())).weak());
-                }
-                None => {
-                    ui.label(
-                        egui::RichText::new(
-                            "ffplay not found — needed to view a mirror (ships with ffmpeg)",
-                        )
-                        .color(egui::Color32::from_rgb(230, 80, 60)),
-                    );
-                }
-            }
-        }
+        });
+        ui.add_space(7.0);
 
-        ui.add_enabled_ui(!live, |ui| {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("Mode").strong());
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.mode, Mode::Send, "Send (this screen)");
-                ui.radio_value(&mut self.mode, Mode::Receive, "Receive (watch)");
+        card(ui, "Mode", |ui| {
+            ui.add_enabled_ui(!live, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.mode, Mode::Send, "Send");
+                    ui.selectable_value(&mut self.mode, Mode::Receive, "Receive");
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(match self.mode {
+                            Mode::Send => "share this screen",
+                            Mode::Receive => "watch another screen",
+                        })
+                        .small()
+                        .color(MUTED),
+                    );
+                });
+            });
+        });
+
+        if self.mode == Mode::Send {
+            card(ui, "Capture", |ui| {
+                ui.add_enabled_ui(!live, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.source, Source::Desktop, "Whole screen");
+                        ui.selectable_value(&mut self.source, Source::Window, "A window");
+                    });
+                    if self.source == Source::Window {
+                        ui.add_space(5.0);
+                        let titles = self.titles.clone();
+                        let mut picked = self.picked.clone();
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("window-picker")
+                                .width(300.0)
+                                .selected_text(
+                                    picked.clone().unwrap_or_else(|| "Choose a window".into()),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for t in &titles {
+                                        let selected = picked.as_deref() == Some(t.as_str());
+                                        if ui.selectable_label(selected, t).clicked() {
+                                            picked = Some(t.clone());
+                                        }
+                                    }
+                                });
+                            if ui.button("Refresh").clicked() {
+                                self.titles = windows_list::window_titles();
+                            }
+                        });
+                        self.picked = picked;
+                    }
+                });
             });
 
-            if self.mode == Mode::Send {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Capture").strong());
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.source, Source::Desktop, "Whole screen");
-                    ui.radio_value(&mut self.source, Source::Window, "A window");
-                });
-                if self.source == Source::Window {
-                    let titles = self.titles.clone();
-                    let mut picked = self.picked.clone();
+            card(ui, "Connection", |ui| {
+                ui.add_enabled_ui(!live, |ui| {
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("window-picker")
-                            .width(300.0)
-                            .selected_text(picked.clone().unwrap_or_else(|| "Choose a window".into()))
-                            .show_ui(ui, |ui| {
-                                for t in &titles {
-                                    let selected = picked.as_deref() == Some(t.as_str());
-                                    if ui.selectable_label(selected, t).clicked() {
-                                        picked = Some(t.clone());
-                                    }
-                                }
-                            });
-                        if ui.button("Refresh").clicked() {
-                            self.titles = windows_list::window_titles();
-                        }
-                    });
-                    self.picked = picked;
-                }
-
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Quality").strong());
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("fps")
-                        .selected_text(format!("{} fps", self.fps))
-                        .show_ui(ui, |ui| {
-                            for f in FPS {
-                                ui.selectable_value(&mut self.fps, f, format!("{f} fps"));
-                            }
-                        });
-                    egui::ComboBox::from_id_salt("height")
-                        .selected_text(height_label(self.height))
-                        .show_ui(ui, |ui| {
-                            for h in HEIGHTS {
-                                ui.selectable_value(&mut self.height, h, height_label(h));
-                            }
-                        });
-                });
-                ui.add(
-                    egui::Slider::new(&mut self.kbps, 500..=12000)
-                        .suffix(" kbps")
-                        .text("Bitrate"),
-                );
-                ui.checkbox(&mut self.audio, "Mirror system sound");
-                ui.checkbox(&mut self.mic, "Microphone (mixed with system sound)");
-                if self.mic {
-                    let mut picked = self.mic_device.clone();
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("mic-device")
-                            .width(300.0)
-                            .selected_text(
-                                picked
-                                    .clone()
-                                    .unwrap_or_else(|| "Windows default microphone".into()),
-                            )
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(picked.is_none(), "Windows default microphone")
-                                    .clicked()
-                                {
-                                    picked = None;
-                                }
-                                for name in &self.mics {
-                                    let selected = picked.as_deref() == Some(name.as_str());
-                                    if ui.selectable_label(selected, name).clicked() {
-                                        picked = Some(name.clone());
-                                    }
-                                }
-                            });
-                        if ui.button("Refresh").clicked() {
-                            self.mics = audio::input_names();
-                            if let Some(sel) = &self.mic_device {
-                                if !self.mics.contains(sel) {
-                                    self.mic_device = audio::preferred_input(&self.mics);
-                                }
-                            }
-                        }
-                    });
-                    if self.mic_device != picked {
-                        self.mic_device = picked;
-                    }
-                }
-                ui.checkbox(&mut self.hw_accel, "Hardware acceleration (DXGI + GPU)");
-                let pipe_label = if self.caps_rx.is_some() && self.hw_accel {
-                    "Probing DXGI capture and GPU encoder...".to_string()
-                } else {
-                    let cap = if self.hw_accel && self.source == Source::Desktop {
-                        self.caps.capture
-                    } else {
-                        CaptureBackend::Gdigrab
-                    };
-                    let enc = if self.hw_accel {
-                        self.caps.encoder
-                    } else {
-                        VideoEncoder::Libx264
-                    };
-                    format!("Pipeline: {} + {}", cap.label(), enc.label())
-                };
-                ui.label(egui::RichText::new(pipe_label).small().weak());
-
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Connection").strong());
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut self.transport,
-                        Transport::Network,
-                        "Wi-Fi / LAN / Cable PC",
-                    );
-                    let usb_clicked = ui
-                        .radio_value(
+                        ui.selectable_value(
+                            &mut self.transport,
+                            Transport::Network,
+                            "Wi-Fi / LAN",
+                        );
+                        let usb = ui.selectable_value(
                             &mut self.transport,
                             Transport::UsbCable,
-                            "USB Cable (Android)",
-                        )
-                        .clicked();
-                    if usb_clicked && !self.adb_probed {
-                        self.refresh_adb();
-                    }
-                });
+                            "USB / Android",
+                        );
+                        if usb.clicked() && !self.adb_probed {
+                            self.refresh_adb();
+                        }
+                    });
+                    ui.add_space(5.0);
 
-                match self.transport {
-                    Transport::Network => {
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut self.low_latency, false, "Reliable (TCP)");
-                            ui.radio_value(&mut self.low_latency, true, "Low latency (UDP)");
-                        });
-                        if self.low_latency {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.host)
-                                    .hint_text("Receiver IP (press Connect there first)")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    "UDP drops a lost frame instead of queueing it, so the lag stays fixed at ~0.1 s. Weak Wi-Fi means an occasional brief glitch.",
-                                )
-                                .small()
-                                .weak(),
-                            );
-                        } else {
+                    match self.transport {
+                        Transport::Network => {
                             ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.low_latency,
+                                    false,
+                                    "Reliable (TCP)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.low_latency,
+                                    true,
+                                    "Low latency (UDP)",
+                                );
+                            });
+                            if self.low_latency {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.host)
+                                        .hint_text("Receiver IP (press Connect there first)")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "UDP drops a lost frame instead of queueing it, so the lag stays fixed at ~0.1 s. Weak Wi-Fi means an occasional brief glitch.",
+                                    )
+                                    .small()
+                                    .color(MUTED),
+                                );
+                            } else {
                                 let primary = self
                                     .local_addrs
                                     .first()
-                                    .map(|a| a.ip.as_str())
-                                    .unwrap_or("your-lan-ip");
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "On the other PC choose Receive and enter: {primary}"
-                                    ))
-                                    .weak(),
-                                );
-                                if ui.small_button("Copy").clicked() {
-                                    ui.ctx().copy_text(primary.to_string());
-                                }
-                                if ui.small_button("Refresh IPs").clicked() {
+                                    .map(|a| a.ip.clone())
+                                    .unwrap_or_else(|| "your-lan-ip".into());
+                                let mut refresh_ips = false;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Receiver enters")
+                                            .small()
+                                            .color(MUTED),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&primary)
+                                            .monospace()
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(primary.clone());
+                                    }
+                                    if ui.small_button("Refresh IPs").clicked() {
+                                        refresh_ips = true;
+                                    }
+                                });
+                                if refresh_ips {
                                     self.refresh_ips();
                                 }
-                            });
-                            if self.local_addrs.len() > 1 {
-                                let list = self
-                                    .local_addrs
-                                    .iter()
-                                    .map(LocalAddr::display_label)
-                                    .collect::<Vec<_>>()
-                                    .join(" · ");
-                                ui.label(
-                                    egui::RichText::new(format!("All IPs: {list}")).small().weak(),
-                                );
+                                if self.local_addrs.len() > 1 {
+                                    let list = self
+                                        .local_addrs
+                                        .iter()
+                                        .map(LocalAddr::display_label)
+                                        .collect::<Vec<_>>()
+                                        .join(" · ");
+                                    ui.label(
+                                        egui::RichText::new(format!("All IPs: {list}"))
+                                            .small()
+                                            .color(MUTED),
+                                    );
+                                }
                             }
                         }
-                    }
-                    Transport::UsbCable => {
-                        ui.horizontal(|ui| {
-                            ui.radio_value(
-                                &mut self.usb_mode,
-                                UsbMode::UltraLowLatency,
-                                "Ultra-Low Latency (ADB Browser)",
-                            );
-                            ui.radio_value(
-                                &mut self.usb_mode,
-                                UsbMode::Compatible,
-                                "Compatible (VLC / Tethering)",
-                            );
-                        });
-                        match &self.adb {
-                            Some(p) => {
-                                ui.label(
-                                    egui::RichText::new(format!("adb: {}", p.display())).weak(),
-                                );
-                            }
-                            None => {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "adb.exe not found (optional: needed for USB debugging tunnel; USB Tethering works without adb).",
-                                    )
-                                    .weak(),
-                                );
-                            }
-                        }
-
-                        if self.adb.is_some() {
-                            let devices = self.adb_devices.clone();
-                            let mut picked = self.picked_serial.clone();
-                            let selected_label = devices
-                                .iter()
-                                .find(|d| picked.as_deref() == Some(d.serial.as_str()))
-                                .map(AdbDevice::label)
-                                .unwrap_or_else(|| "No USB debugging device found".into());
+                        Transport::UsbCable => {
                             ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("adb-device")
-                                    .width(300.0)
-                                    .selected_text(selected_label)
-                                    .show_ui(ui, |ui| {
-                                        for d in &devices {
-                                            let is_sel =
-                                                picked.as_deref() == Some(d.serial.as_str());
-                                            if ui.selectable_label(is_sel, d.label()).clicked() {
-                                                picked = Some(d.serial.clone());
-                                            }
-                                        }
-                                    });
-                                if ui.button("Refresh").clicked() {
-                                    self.refresh_adb();
-                                    self.refresh_ips();
-                                }
+                                ui.selectable_value(
+                                    &mut self.usb_mode,
+                                    UsbMode::UltraLowLatency,
+                                    "Ultra-low latency",
+                                );
+                                ui.selectable_value(
+                                    &mut self.usb_mode,
+                                    UsbMode::Compatible,
+                                    "Compatible",
+                                );
                             });
-                            if picked != self.picked_serial {
-                                self.picked_serial = picked;
-                            }
-                            if let Some(err) = &self.adb_error {
-                                ui.label(
-                                    egui::RichText::new(err)
+                            ui.label(
+                                egui::RichText::new(match self.usb_mode {
+                                    UsbMode::UltraLowLatency => {
+                                        "Phone/tablet browser viewer (WebCodecs + raw PCM)."
+                                    }
+                                    UsbMode::Compatible => {
+                                        "VLC / mpv or USB tethering via HTTP."
+                                    }
+                                })
+                                .small()
+                                .color(MUTED),
+                            );
+                            ui.add_space(2.0);
+                            match &self.adb {
+                                Some(p) => {
+                                    ui.label(
+                                        egui::RichText::new("● adb ready")
+                                            .size(11.0)
+                                            .color(ACCENT),
+                                    )
+                                    .on_hover_text(p.display().to_string());
+                                }
+                                None => {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "adb.exe not found — optional; USB Tethering still works without it.",
+                                        )
                                         .small()
-                                        .color(egui::Color32::from_rgb(230, 160, 60)),
+                                        .color(WARN),
+                                    );
+                                }
+                            }
+
+                            if self.adb.is_some() {
+                                let devices = self.adb_devices.clone();
+                                let mut picked = self.picked_serial.clone();
+                                let selected_label = devices
+                                    .iter()
+                                    .find(|d| picked.as_deref() == Some(d.serial.as_str()))
+                                    .map(AdbDevice::label)
+                                    .unwrap_or_else(|| "No USB debugging device found".into());
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt("adb-device")
+                                        .width(300.0)
+                                        .selected_text(selected_label)
+                                        .show_ui(ui, |ui| {
+                                            for d in &devices {
+                                                let is_sel = picked.as_deref()
+                                                    == Some(d.serial.as_str());
+                                                if ui
+                                                    .selectable_label(is_sel, d.label())
+                                                    .clicked()
+                                                {
+                                                    picked = Some(d.serial.clone());
+                                                }
+                                            }
+                                        });
+                                    if ui.button("Refresh").clicked() {
+                                        self.refresh_adb();
+                                        self.refresh_ips();
+                                    }
+                                });
+                                if picked != self.picked_serial {
+                                    self.picked_serial = picked;
+                                }
+                                if let Some(err) = &self.adb_error {
+                                    ui.label(
+                                        egui::RichText::new(err).small().color(WARN),
+                                    );
+                                }
+                            }
+
+                            if let Some(dev) = self.selected_adb_device() {
+                                if dev.is_ready() {
+                                    ui.checkbox(
+                                        &mut self.auto_open_on_device,
+                                        "Auto-open viewer in phone/tablet browser",
+                                    );
+                                    let url_hint = match self.usb_mode {
+                                        UsbMode::UltraLowLatency => format!(
+                                            "USB live URL: http://127.0.0.1:{}",
+                                            self.port
+                                        ),
+                                        UsbMode::Compatible => format!(
+                                            "USB tunnel URL: http://127.0.0.1:{} (or .../stream.mp4)",
+                                            self.port
+                                        ),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(url_hint).small().color(MUTED),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Device is '{}' — unlock it, allow USB debugging, and click Refresh.",
+                                            dev.state
+                                        ))
+                                        .small()
+                                        .color(WARN),
+                                    );
+                                }
+                            } else {
+                                let hint_url = self
+                                    .local_addrs
+                                    .first()
+                                    .map(|a| format!("http://{}:{}", a.ip, self.port))
+                                    .unwrap_or_else(|| format!("http://<pc-ip>:{}", self.port));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "USB Debugging: connect the cable, enable USB debugging and click Refresh.\nUSB Tethering: turn it on and open {hint_url} on your device."
+                                    ))
+                                    .small()
+                                    .color(MUTED),
                                 );
                             }
                         }
+                    }
 
-                        if let Some(dev) = self.selected_adb_device() {
-                            if dev.is_ready() {
-                                ui.checkbox(
-                                    &mut self.auto_open_on_device,
-                                    "Auto-open viewer in phone/tablet browser",
-                                );
-                                let url_hint = match self.usb_mode {
-                                    UsbMode::UltraLowLatency => format!(
-                                        "USB live URL: http://127.0.0.1:{} (WebCodecs + raw PCM)",
-                                        self.port
-                                    ),
-                                    UsbMode::Compatible => format!(
-                                        "USB tunnel URL: http://127.0.0.1:{} (or .../stream.mp4 in VLC/mpv)",
-                                        self.port
-                                    ),
-                                };
-                                ui.label(egui::RichText::new(url_hint).weak());
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Device is '{}' — unlock it, allow USB debugging, and click Refresh.",
-                                        dev.state
-                                    ))
-                                    .color(egui::Color32::from_rgb(230, 160, 60)),
-                                );
+                    ui.add(egui::Slider::new(&mut self.port, 1..=65535).text("Port"));
+                });
+            });
+            card(ui, "Quality & audio", |ui| {
+                ui.add_enabled_ui(!live, |ui| {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("fps")
+                            .selected_text(format!("{} fps", self.fps))
+                            .show_ui(ui, |ui| {
+                                for f in FPS {
+                                    ui.selectable_value(&mut self.fps, f, format!("{f} fps"));
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("height")
+                            .selected_text(height_label(self.height))
+                            .show_ui(ui, |ui| {
+                                for h in HEIGHTS {
+                                    ui.selectable_value(&mut self.height, h, height_label(h));
+                                }
+                            });
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut self.kbps, 500..=12000)
+                            .suffix(" kbps")
+                            .text("Bitrate"),
+                    );
+                    ui.add_space(2.0);
+                    ui.checkbox(&mut self.audio, "Mirror system sound");
+                    ui.checkbox(&mut self.mic, "Microphone (mixed with system sound)");
+                    if self.mic {
+                        let mut picked = self.mic_device.clone();
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("mic-device")
+                                .width(300.0)
+                                .selected_text(
+                                    picked
+                                        .clone()
+                                        .unwrap_or_else(|| "Windows default microphone".into()),
+                                )
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            picked.is_none(),
+                                            "Windows default microphone",
+                                        )
+                                        .clicked()
+                                    {
+                                        picked = None;
+                                    }
+                                    for name in &self.mics {
+                                        let selected = picked.as_deref() == Some(name.as_str());
+                                        if ui.selectable_label(selected, name).clicked() {
+                                            picked = Some(name.clone());
+                                        }
+                                    }
+                                });
+                            if ui.button("Refresh").clicked() {
+                                self.mics = audio::input_names();
+                                if let Some(sel) = &self.mic_device {
+                                    if !self.mics.contains(sel) {
+                                        self.mic_device = audio::preferred_input(&self.mics);
+                                    }
+                                }
                             }
+                        });
+                        if self.mic_device != picked {
+                            self.mic_device = picked;
+                        }
+                    }
+                    let pipe_label = if self.caps_rx.is_some() && self.hw_accel {
+                        "Probing DXGI capture and GPU encoder...".to_string()
+                    } else {
+                        let cap = if self.hw_accel && self.source == Source::Desktop {
+                            self.caps.capture
                         } else {
-                            let hint_url = self
-                                .local_addrs
-                                .first()
-                                .map(|a| format!("http://{}:{}", a.ip, self.port))
-                                .unwrap_or_else(|| format!("http://<pc-ip>:{}", self.port));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "USB Debugging: connect cable, enable USB debugging & click Refresh.\nUSB Tethering: turn on USB tethering and open {hint_url} on your device."
-                                ))
-                                .small()
-                                .weak(),
+                            CaptureBackend::Gdigrab
+                        };
+                        let enc = if self.hw_accel {
+                            self.caps.encoder
+                        } else {
+                            VideoEncoder::Libx264
+                        };
+                        format!("Pipeline: {} + {}", cap.label(), enc.label())
+                    };
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.hw_accel, "Hardware acceleration (DXGI + GPU)");
+                        ui.label(egui::RichText::new(pipe_label).small().color(MUTED));
+                    });
+                });
+
+                // Levels stay live while mirroring: the audio thread reads them
+                // through `Volumes`, so no restart is needed.
+                if self.audio || self.mic {
+                    ui.add_space(9.0);
+                    ui.separator();
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("LEVELS").size(10.5).strong().color(MUTED))
+                            .on_hover_text(
+                                "0% mutes, 100% is normal, 200% boosts. Adjustable while live.",
                             );
+                        if self.audio {
+                            let mut system = self.volumes.system();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut system, 0.0..=audio::MAX_GAIN)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .text("System sound"),
+                                )
+                                .changed()
+                            {
+                                self.volumes.set_system(system);
+                            }
+                        }
+                    });
+                    if self.mic {
+                        let mut mic = self.volumes.mic();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut mic, 0.0..=audio::MAX_GAIN)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .text("Microphone"),
+                            )
+                            .changed()
+                        {
+                            self.volumes.set_mic(mic);
                         }
                     }
                 }
-            } else {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Connection (LAN / Cable)").strong());
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.low_latency, false, "Reliable (TCP)");
-                    ui.radio_value(&mut self.low_latency, true, "Low latency (UDP)");
+            });
+
+        } else {
+            card(ui, "Connection", |ui| {
+                ui.add_enabled_ui(!live, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.low_latency, false, "Reliable (TCP)");
+                        ui.selectable_value(&mut self.low_latency, true, "Low latency (UDP)");
+                    });
+                    if self.low_latency {
+                        ui.label(
+                            egui::RichText::new(
+                                "UDP: press Connect first, then start sending to this PC's IP.",
+                            )
+                            .small()
+                            .color(MUTED),
+                        );
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.host)
+                                .hint_text("Sender IP (e.g. 192.168.1.5)")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    ui.add(egui::Slider::new(&mut self.port, 1..=65535).text("Port"));
                 });
-                if self.low_latency {
-                    ui.label(
-                        egui::RichText::new(
-                            "UDP: press Connect first, then start sending to this PC's IP. No IP needed here.",
-                        )
-                        .weak(),
-                    );
-                } else {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.host)
-                            .hint_text("Sender IP (e.g. 192.168.1.5)")
-                            .desired_width(f32::INFINITY),
-                    );
-                }
-            }
-            ui.add(egui::Slider::new(&mut self.port, 1..=65535).text("Port"));
-        });
-
-        // Levels are intentionally outside the disabled-while-live block: the
-        // audio thread reads them through `Volumes`, so they take effect mid-stream.
-        if self.mode == Mode::Send && (self.audio || self.mic) {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("Audio levels").strong());
-            if self.audio {
-                let mut system = self.volumes.system();
-                if ui
-                    .add(
-                        egui::Slider::new(&mut system, 0.0..=audio::MAX_GAIN)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                            .text("System sound"),
-                    )
-                    .changed()
-                {
-                    self.volumes.set_system(system);
-                }
-            }
-            if self.mic {
-                let mut mic = self.volumes.mic();
-                if ui
-                    .add(
-                        egui::Slider::new(&mut mic, 0.0..=audio::MAX_GAIN)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                            .text("Microphone"),
-                    )
-                    .changed()
-                {
-                    self.volumes.set_mic(mic);
-                }
-            }
-            ui.label(
-                egui::RichText::new(
-                    "0% mutes; up to 200% boosts. Can be adjusted while mirroring.",
-                )
-                .small()
-                .weak(),
-            );
+            });
         }
+    }
 
-        ui.add_space(10.0);
+    fn actions(&mut self, ui: &mut egui::Ui) {
+        let live = self.streamer.is_some();
         ui.horizontal(|ui| {
-            let (label, color) = match self.mode {
-                Mode::Send => ("Start Mirroring", egui::Color32::from_rgb(31, 140, 80)),
-                Mode::Receive => ("Connect", egui::Color32::from_rgb(31, 140, 80)),
+            let (label, ready) = match self.mode {
+                Mode::Send => ("Start Mirroring", self.ffmpeg.is_some()),
+                Mode::Receive => ("Connect", self.ffplay.is_some()),
             };
-            let go = egui::Button::new(egui::RichText::new(label).strong()).fill(color);
-            let ready = match self.mode {
-                Mode::Send => self.ffmpeg.is_some(),
-                Mode::Receive => self.ffplay.is_some(),
-            };
-            if ui.add_enabled(!live && ready, go).clicked() {
+            if ui
+                .add_enabled(!live && ready, accent_button(label, 165.0))
+                .clicked()
+            {
                 self.start();
             }
-            let stop = egui::Button::new(egui::RichText::new("Stop").strong())
-                .fill(egui::Color32::from_rgb(185, 45, 55));
-            if ui.add_enabled(live, stop).clicked() {
+            if ui
+                .add_enabled(live, danger_button("Stop", 82.0))
+                .clicked()
+            {
                 self.stop();
             }
             if live && self.mode == Mode::Send && self.transport == Transport::UsbCable {
@@ -959,32 +1174,106 @@ impl Studio {
                     }
                 }
             }
-            if ui.button("Clear log").clicked() {
-                self.log.lock().unwrap().clear();
-            }
         });
 
         if let Some(e) = &self.error {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(235, 90, 70)));
+            ui.add_space(7.0);
+            error_banner(ui, e);
         }
     }
 
-    fn log_view(&mut self, ui: &mut egui::Ui) {
+    fn header(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Streamlet")
+                        .size(27.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    egui::RichText::new("Screen and sound, mirrored.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (label, fg, bg) = match self.started {
+                    Some(start) => {
+                        let label = match (self.mode, self.transport) {
+                            (Mode::Send, Transport::Network) if self.low_latency => {
+                                format!("LIVE {}", hhmmss(start.elapsed()))
+                            }
+                            (Mode::Send, Transport::Network) => {
+                                format!("WAITING {}", hhmmss(start.elapsed()))
+                            }
+                            (Mode::Send, Transport::UsbCable) => {
+                                format!("USB LIVE {}", hhmmss(start.elapsed()))
+                            }
+                            (Mode::Receive, _) => {
+                                format!("CONNECTED {}", hhmmss(start.elapsed()))
+                            }
+                        };
+                        (label, DANGER, egui::Color32::from_rgb(54, 22, 27))
+                    }
+                    None => (
+                        "IDLE".to_string(),
+                        MUTED,
+                        egui::Color32::from_rgb(31, 35, 42),
+                    ),
+                };
+                status_pill(ui, &label, fg, bg);
+            });
+        });
+    }
+
+    fn log_view(&mut self, ui: &mut egui::Ui, height: f32) {
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("ACTIVITY").size(10.5).strong().color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    clear = true;
+                }
+            });
+        });
+        if clear {
+            self.log.lock().unwrap().clear();
+        }
         let lines = {
             let log = self.log.lock().unwrap();
             log[log.len().saturating_sub(MAX_LOG_LINES)..].to_vec()
         };
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
+        egui::Frame::new()
+            .fill(WELL_BG)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                if lines.is_empty() {
-                    ui.label(egui::RichText::new("ffmpeg/ffplay output appears here.").weak());
-                }
-                for line in &lines {
-                    ui.monospace(line);
-                }
+                ui.set_width(ui.available_width());
+                ui.set_height(height);
+                egui::ScrollArea::vertical()
+                    .id_salt("log")
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if lines.is_empty() {
+                            ui.label(
+                                egui::RichText::new("ffmpeg / ffplay output appears here.")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        }
+                        for line in &lines {
+                            ui.label(
+                                egui::RichText::new(line)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(190, 198, 210)),
+                            );
+                        }
+                    });
             });
     }
 }
@@ -1031,33 +1320,37 @@ impl eframe::App for Studio {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
 
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.heading("Streamlet");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match self.started {
-                    Some(start) => {
-                        let label = match (self.mode, self.transport) {
-                            (Mode::Send, Transport::Network) if self.low_latency => "MIRRORING (UDP)",
-                            (Mode::Send, Transport::Network) => "MIRRORING (waiting for receiver)",
-                            (Mode::Send, Transport::UsbCable) => "MIRRORING (USB / HTTP)",
-                            (Mode::Receive, _) => "CONNECTED",
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("{label} {}", hhmmss(start.elapsed())))
-                                .color(egui::Color32::from_rgb(255, 60, 80))
-                                .strong(),
-                        )
-                    }
-                    None => ui.label(egui::RichText::new("idle").weak()),
-                };
-            });
-        });
+        // Root Ui has no margin of its own, so give the whole app a gutter.
+        egui::Frame::new()
+            .fill(BG)
+            .inner_margin(egui::Margin {
+                left: 16,
+                right: 16,
+                top: 0,
+                bottom: 12,
+            })
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                self.header(ui);
+                ui.add_space(11.0);
 
-        ui.add_space(6.0);
-        self.controls(ui);
-        ui.add_space(10.0);
-        ui.separator();
-        self.log_view(ui);
+                // Settings scroll only when the window is too short for them. The log
+                // takes whatever space is left above the bottom edge.
+                let controls_height = (ui.available_height() - 200.0).max(160.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("controls-scroll")
+                    .max_height(controls_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.controls(ui);
+                    });
+
+                ui.add_space(9.0);
+                self.actions(ui);
+                ui.add_space(9.0);
+                let log_height = (ui.available_height() - 48.0).max(80.0);
+                self.log_view(ui, log_height);
+            });
     }
 }
