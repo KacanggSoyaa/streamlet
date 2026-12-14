@@ -95,6 +95,8 @@ struct Studio {
     mic: bool,
     mic_device: Option<String>,
     mics: Vec<String>,
+    /// Capture levels shared with the running audio thread, so sliders work live.
+    volumes: Arc<audio::Volumes>,
     hw_accel: bool,
     caps: Capabilities,
     caps_rx: Option<std::sync::mpsc::Receiver<Capabilities>>,
@@ -146,6 +148,7 @@ impl Studio {
             mic: false,
             mic_device,
             mics,
+            volumes: Arc::new(audio::Volumes::default()),
             hw_accel: true,
             caps: Capabilities::default(),
             caps_rx,
@@ -329,7 +332,8 @@ impl Studio {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
         let log = self.log.clone();
-        std::thread::spawn(move || audio::run(ready_tx, stdin_rx, log, source));
+        let volumes = self.volumes.clone();
+        std::thread::spawn(move || audio::run(ready_tx, stdin_rx, log, source, volumes));
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(stdin_tx),
             Ok(Err(e)) => {
@@ -421,8 +425,9 @@ impl Studio {
                 let pcm_tx = live_relay.pcm_sender();
                 let log = self.log.clone();
                 let source = audio_source(&settings);
+                let volumes = self.volumes.clone();
                 std::thread::spawn(move || {
-                    audio::run_pcm(ready_tx, log, source, move |pcm| pcm_tx.send(pcm))
+                    audio::run_pcm(ready_tx, log, source, volumes, move |pcm| pcm_tx.send(pcm))
                 });
                 match ready_rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(Ok(())) => {}
@@ -879,6 +884,46 @@ impl Studio {
             }
             ui.add(egui::Slider::new(&mut self.port, 1..=65535).text("Port"));
         });
+
+        // Levels are intentionally outside the disabled-while-live block: the
+        // audio thread reads them through `Volumes`, so they take effect mid-stream.
+        if self.mode == Mode::Send && (self.audio || self.mic) {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Audio levels").strong());
+            if self.audio {
+                let mut system = self.volumes.system();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut system, 0.0..=audio::MAX_GAIN)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("System sound"),
+                    )
+                    .changed()
+                {
+                    self.volumes.set_system(system);
+                }
+            }
+            if self.mic {
+                let mut mic = self.volumes.mic();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut mic, 0.0..=audio::MAX_GAIN)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("Microphone"),
+                    )
+                    .changed()
+                {
+                    self.volumes.set_mic(mic);
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "0% mutes; up to 200% boosts. Can be adjusted while mirroring.",
+                )
+                .small()
+                .weak(),
+            );
+        }
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {

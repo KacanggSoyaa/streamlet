@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::process::ChildStdin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -53,6 +54,57 @@ impl Source {
     }
 }
 
+/// The loudest a source can be boosted. Past 200% the mix only clips more.
+pub const MAX_GAIN: f32 = 2.0;
+
+/// How loud each captured source is mixed in, shared with the UI so the sliders
+/// take effect while a stream is running. 1.0 is unchanged; 0.0 is muted.
+pub struct Volumes {
+    system: AtomicU32,
+    mic: AtomicU32,
+}
+
+impl Volumes {
+    pub fn new(system: f32, mic: f32) -> Self {
+        Self {
+            system: AtomicU32::new(gain_bits(system)),
+            mic: AtomicU32::new(gain_bits(mic)),
+        }
+    }
+
+    pub fn system(&self) -> f32 {
+        f32::from_bits(self.system.load(Ordering::Relaxed))
+    }
+
+    pub fn mic(&self) -> f32 {
+        f32::from_bits(self.mic.load(Ordering::Relaxed))
+    }
+
+    pub fn set_system(&self, gain: f32) {
+        self.system.store(gain_bits(gain), Ordering::Relaxed);
+    }
+
+    pub fn set_mic(&self, gain: f32) {
+        self.mic.store(gain_bits(gain), Ordering::Relaxed);
+    }
+}
+
+impl Default for Volumes {
+    fn default() -> Self {
+        Self::new(1.0, 1.0)
+    }
+}
+
+/// Keeps a slider or a saved value inside the range the mixer can use.
+fn gain_bits(gain: f32) -> u32 {
+    let gain = if gain.is_finite() {
+        gain.clamp(0.0, MAX_GAIN)
+    } else {
+        1.0
+    };
+    gain.to_bits()
+}
+
 /// Friendly names of the devices Windows can capture from (microphones, line-in,
 /// virtual cables), for the device picker.
 pub fn input_names() -> Vec<String> {
@@ -90,6 +142,8 @@ struct Tap {
     capture: AudioCaptureClient,
     event: wasapi::Handle,
     name: String,
+    /// True for the microphone tap, which picks the mic gain from `Volumes`.
+    mic: bool,
     /// Mic taps only: detects a device that only ever sends digital silence.
     watch: Option<MicWatch>,
 }
@@ -177,6 +231,7 @@ impl Tap {
             capture,
             event,
             name,
+            mic: !loopback,
             watch: if loopback { None } else { Some(MicWatch::new()) },
         })
     }
@@ -202,12 +257,13 @@ impl Tap {
 pub struct Mixer {
     taps: Vec<Tap>,
     queues: Vec<VecDeque<u8>>,
+    volumes: Arc<Volumes>,
     last_write: Instant,
     warning: Option<String>,
 }
 
 impl Mixer {
-    pub fn open(source: &Source) -> Result<Self, String> {
+    pub fn open(source: &Source, volumes: Arc<Volumes>) -> Result<Self, String> {
         let mut taps = Vec::new();
         if source.system() {
             taps.push(Tap::open(true, None)?);
@@ -218,6 +274,7 @@ impl Mixer {
         Ok(Self {
             queues: taps.iter().map(|_| VecDeque::new()).collect(),
             taps,
+            volumes,
             last_write: Instant::now(),
             warning: None,
         })
@@ -279,7 +336,12 @@ impl Mixer {
             while queue.len() / FRAME_BYTES > frames + MAX_BACKLOG_FRAMES {
                 queue.drain(..FRAME_BYTES);
             }
-            let peak = mix_into(&mut out, queue);
+            let gain = if tap.mic {
+                self.volumes.mic()
+            } else {
+                self.volumes.system()
+            };
+            let peak = mix_into(&mut out, queue, gain);
             if let Some(watch) = tap.watch.as_mut() {
                 if watch.observe(peak, frames) {
                     self.warning = Some(format!(
@@ -293,10 +355,11 @@ impl Mixer {
     }
 }
 
-/// Adds one source's f32le samples into `out` (clamped), and consumes them.
-/// Missing samples count as silence, so a short source never mutes the block.
-/// Returns the loudest sample seen, for silence detection.
-fn mix_into(out: &mut [u8], queue: &mut VecDeque<u8>) -> f32 {
+/// Adds one source's f32le samples into `out` (scaled by `gain`, then clamped),
+/// and consumes them. Missing samples count as silence, so a short source never
+/// mutes the block. Returns the source's loudest sample before gain, for silence
+/// detection (a deliberately lowered volume must not look like a dead mic).
+fn mix_into(out: &mut [u8], queue: &mut VecDeque<u8>, gain: f32) -> f32 {
     let samples = (out.len() / FRAME_BYTES) * CHANNELS;
     let src = queue.make_contiguous();
     let n = samples.min(src.len() / 4);
@@ -307,7 +370,7 @@ fn mix_into(out: &mut [u8], queue: &mut VecDeque<u8>) -> f32 {
         let b = f32::from_le_bytes([src[at], src[at + 1], src[at + 2], src[at + 3]]);
         if b.is_finite() {
             peak = peak.max(b.abs());
-            let sum = (a + b).clamp(-1.0, 1.0);
+            let sum = (a + b * gain).clamp(-1.0, 1.0);
             out[at..at + 4].copy_from_slice(&sum.to_le_bytes());
         }
     }
@@ -322,8 +385,9 @@ pub fn run(
     stdin_rx: Receiver<ChildStdin>,
     log: Arc<Mutex<Vec<String>>>,
     source: Source,
+    volumes: Arc<Volumes>,
 ) {
-    let mut mixer = match Mixer::open(&source) {
+    let mut mixer = match Mixer::open(&source, volumes) {
         Ok(m) => m,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -362,11 +426,12 @@ pub fn run_pcm<F>(
     ready: Sender<Result<(), String>>,
     log: Arc<Mutex<Vec<String>>>,
     source: Source,
+    volumes: Arc<Volumes>,
     mut on_pcm: F,
 ) where
     F: FnMut(Vec<u8>) -> bool,
 {
-    let mut mixer = match Mixer::open(&source) {
+    let mut mixer = match Mixer::open(&source, volumes) {
         Ok(m) => m,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -422,7 +487,7 @@ fn note(log: &Mutex<Vec<String>>, msg: String) {
 /// Opens the system-sound device and captures for `limit`. Returns raw f32le bytes.
 #[cfg(test)]
 pub fn capture_for(limit: std::time::Duration) -> Result<Vec<u8>, String> {
-    let mut mixer = Mixer::open(&Source::System)?;
+    let mut mixer = Mixer::open(&Source::System, Arc::new(Volumes::default()))?;
     mixer.start();
     let mut out = Vec::new();
     let started = Instant::now();
@@ -455,7 +520,7 @@ mod tests {
         // Frames 0-1 carry system sound; the mic only covers frame 0.
         let mut out = frames(&[0.5, 0.5, 0.5, 0.5, 0.1, 0.1, 0.1, 0.1]);
         let mut mic = VecDeque::from(frames(&[0.25, -0.5, 0.9, 0.9]));
-        assert_eq!(mix_into(&mut out, &mut mic), 0.9);
+        assert_eq!(mix_into(&mut out, &mut mic, 1.0), 0.9);
 
         let v = as_f32(&out);
         assert_eq!(v[0], 0.75);
@@ -471,8 +536,35 @@ mod tests {
     fn non_finite_samples_do_not_poison_the_mix() {
         let mut out = frames(&[0.5, 0.5]);
         let mut mic = VecDeque::from(frames(&[f32::NAN, f32::INFINITY]));
-        mix_into(&mut out, &mut mic);
+        mix_into(&mut out, &mut mic, 1.0);
         assert_eq!(as_f32(&out), vec![0.5, 0.5]);
+    }
+
+    /// Each source is scaled by its own gain, and the peak used for the silent-mic
+    /// warning is measured before gain (so muting the slider is not "no signal").
+    #[test]
+    fn volume_scales_a_source_without_hiding_its_peak() {
+        let mut out = frames(&[0.1, -0.1, 0.2, -0.2]);
+        let mut mic = VecDeque::from(frames(&[0.4, -0.4]));
+        assert_eq!(mix_into(&mut out, &mut mic, 0.5), 0.4);
+
+        let v = as_f32(&out);
+        assert_eq!(v[0], 0.3);
+        assert_eq!(v[1], -0.3);
+        assert_eq!(&v[2..], &[0.2, -0.2]);
+    }
+
+    /// Sliders are clamped to a usable range and shared values can change live.
+    #[test]
+    fn volumes_clamp_and_update() {
+        let volumes = Volumes::new(5.0, -1.0);
+        assert_eq!(volumes.system(), MAX_GAIN);
+        assert_eq!(volumes.mic(), 0.0);
+
+        volumes.set_system(0.5);
+        volumes.set_mic(f32::NAN);
+        assert_eq!(volumes.system(), 0.5);
+        assert_eq!(volumes.mic(), 1.0);
     }
 
     /// Captures 2s of system audio to %TEMP%\loopback.raw. Also guards the bug where a
@@ -502,7 +594,10 @@ mod tests {
     fn microphone_streams_audio() {
         let names = input_names();
         println!("capture devices: {names:?}");
-        let mut mixer = match Mixer::open(&Source::Mic(names.first().cloned())) {
+        let mut mixer = match Mixer::open(
+            &Source::Mic(names.first().cloned()),
+            Arc::new(Volumes::default()),
+        ) {
             Ok(m) => m,
             Err(e) => {
                 println!("skipped, no microphone: {e}");
@@ -589,7 +684,7 @@ mod tests {
             .expect("play tone");
         std::thread::sleep(std::time::Duration::from_millis(700));
 
-        let mut mixer = Mixer::open(&Source::Mic(Some(mic))).unwrap();
+        let mut mixer = Mixer::open(&Source::Mic(Some(mic)), Arc::new(Volumes::default())).unwrap();
         mixer.start();
         let started = Instant::now();
         let mut frames = 0usize;

@@ -15,7 +15,7 @@ Mirror your Windows screen (and system sound) to another Windows PC or an Androi
 
 ## What it does
 
-- Capture: whole desktop or one window (`gdigrab`) + optional system sound (built-in WASAPI loopback, no extra driver) and/or the microphone, mixed into the same audio track
+- Capture: whole desktop or one window (`gdigrab`) + optional system sound (built-in WASAPI loopback, no extra driver) and/or the microphone, mixed into the same audio track, with separate system/microphone level sliders (0–200%, adjustable live)
 - 30/60 fps, native/1080p/720p/480p (never upscales), 500–12000 kbps
 - PC-to-PC: H.264 veryfast + zerolatency + AAC → MPEG-TS over TCP (LAN / Ethernet / USB tethering)
 - PC-to-PC low latency: same encode → MPEG-TS over UDP with a 0.5 s keyframe interval and repeated SPS/PPS, so the receiver shows the picture immediately and its lag does not grow when Wi-Fi drops packets
@@ -31,6 +31,6 @@ RTMP/streaming, webcam, scenes, overlays, chat, recording, saved settings, auto-
 - Windows only. Both PCs must be on the same network.
 - Window capture needs the window visible (not minimized) and can stutter while it is being dragged.
 - System sound is captured natively from the default playback device; if it fails, check that a playback device is active and that the app is allowed to use it (Windows sound settings).
-- The microphone list is what Windows exposes under Settings → Sound → Input. The picker starts on a real capture device (a virtual one such as a phone-as-webcam app or a virtual cable is skipped, since those often send only silence) and you can switch to any listed device (USB mic, headset, virtual cable). It is mixed at full level with system sound. If speech is drowned out or the mix clips, change that device's level in Windows sound settings (there is no separate mic slider); headphones on the sender also stop the mic from picking up the speakers.
+- The microphone list is what Windows exposes under Settings → Sound → Input. The picker starts on a real capture device (a virtual one such as a phone-as-webcam app or a virtual cable is skipped, since those often send only silence) and you can switch to any listed device (USB mic, headset, virtual cable). Use the **Audio levels** sliders to set system sound and microphone independently (0% mutes, 100% is unchanged, up to 200% boosts); they also work while mirroring is running. If speech is drowned out or the mix clips, lower the loud source there (or in Windows sound settings); headphones on the sender also stop the mic from picking up the speakers.
 - If the receiver hears system sound but no microphone, the selected input is probably a virtual device (a phone-as-webcam app, a virtual cable) that sends digital silence, or it is muted. Windows still shows the app "using the microphone" in that case. The log warns after 5 s of total silence; pick the real device in the dropdown.
 - True zero lag over Wi-Fi is not possible: capture, encode, transmit, decode and display cost roughly 50–100 ms together. Low latency (UDP) keeps the total near that floor; Reliable (TCP) can drift to seconds on a congested link because TCP retransmits and queues instead of dropping.

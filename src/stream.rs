@@ -811,7 +811,7 @@ mod tests {
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System));
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System, Arc::new(crate::audio::Volumes::default())));
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("audio thread report")
@@ -958,7 +958,7 @@ mod tests {
             .expect("spawn sender");
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System));
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System, Arc::new(crate::audio::Volumes::default())));
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("audio thread report")
@@ -1061,7 +1061,7 @@ mod tests {
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System));
+        std::thread::spawn(move || crate::audio::run(ready_tx, stdin_rx, Arc::new(Mutex::new(Vec::new())), crate::audio::Source::System, Arc::new(crate::audio::Volumes::default())));
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("audio thread report")
